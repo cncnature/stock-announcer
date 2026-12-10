@@ -1029,6 +1029,16 @@ function renderSettings(){
   <div class="rule"><div class="d">거래량 급증<small>직전 구간 평균 대비 N배 이상 체결</small></div>${nb("rules.volume.mult",R.volume.mult,1)}배 ${sw("rules.volume.on",R.volume.on)}</div>
   <div class="rule"><div class="d">시장 대비 문구<small>코스피와 N%p 이상 다르게 움직이면 “시장보다 강함/약함”을 덧붙임</small></div>${nb("rules.relative.gap",R.relative.gap,0.5)}%p ${sw("rules.relative.on",R.relative.on)}</div>
 
+  <h4>📦 내 종목 옮기기 (다른 PC · 브라우저)</h4>
+  <div class="muted" style="font-size:12px;margin-bottom:6px">종목·평균가·수량·목표가·손절가를 코드 한 줄로 만듭니다. 이 코드를 다른 곳의 같은 칸에 붙여넣고 ‘불러오기’를 누르세요. 코드는 이 PC 밖으로 전송되지 않습니다.</div>
+  <textarea id="xferBox" rows="3" style="width:100%;background:var(--bg);border:1px solid var(--line);border-radius:9px;padding:8px;color:var(--text);font:12px var(--mono)" placeholder="여기에 코드를 붙여넣으세요"></textarea>
+  <div style="display:flex;gap:8px;margin-top:6px;flex-wrap:wrap">
+    <button class="btn sm" id="btnXferMake">내 종목 → 코드 만들기·복사</button>
+    <button class="btn sm" id="btnXferMerge">불러오기 (기존에 추가)</button>
+    <button class="btn sm" id="btnXferReplace">불러오기 (기존 바꾸기)</button>
+    <span class="muted" id="xferMsg" style="font-size:12px;align-self:center"></span>
+  </div>
+
   <h4>📡 데이터</h4>
   <div class="grid2">
     <div class="field"><label>시세 모드</label><select data-path="dataMode"><option value="auto" ${s.dataMode==="auto"?"selected":""}>자동 (실시간, 실패 시 데모)</option><option value="live" ${s.dataMode==="live"?"selected":""}>실시간만</option><option value="demo" ${s.dataMode==="demo"?"selected":""}>데모 (가상 시세)</option></select></div>
@@ -1046,6 +1056,31 @@ function renderSettings(){
       if(el.type==="range") el.previousElementSibling.textContent = el.previousElementSibling.textContent.replace(/[\d.]+$/, el.value);
     };
   });
+  // 종목 옮기기: base64(UTF-8 JSON). 원본 JSON(내보내기 파일 내용)도 받아줌
+  const xmsg=t=>{ $("#xferMsg").textContent=t; };
+  $("#btnXferMake").onclick=async()=>{
+    const json=JSON.stringify({v:1, holdings:Store.data.holdings.map(({code,name,market,avg,qty,target,stop,muted})=>({code,name,market,avg,qty,target,stop,muted}))});
+    const code="SA1:"+btoa(String.fromCharCode(...new TextEncoder().encode(json)));
+    $("#xferBox").value=code; $("#xferBox").select();
+    try{ await navigator.clipboard.writeText(code); xmsg(`${Store.data.holdings.length}개 종목 코드를 복사했습니다.`); }catch(e){ xmsg("코드를 만들었습니다. 직접 복사(Ctrl+C)하세요."); }
+  };
+  const xparse=()=>{
+    let t=$("#xferBox").value.trim(); if(!t) throw new Error("코드를 붙여넣어 주세요.");
+    if(t.startsWith("SA1:")) t=new TextDecoder().decode(Uint8Array.from(atob(t.slice(4)),c=>c.charCodeAt(0)));
+    const d=JSON.parse(t); const hs=(d.holdings||[]).filter(h=>h&&/^[0-9A-Za-z]{6}$/.test(String(h.code)));
+    if(!hs.length) throw new Error("종목을 찾지 못했습니다.");
+    return hs.map(h=>({code:String(h.code),name:String(h.name||""),market:String(h.market||""),avg:Number(h.avg)||null,qty:Number(h.qty)||null,target:Number(h.target)||null,stop:Number(h.stop)||null,muted:!!h.muted}));
+  };
+  const ximport=replace=>{
+    try{
+      const hs=xparse();
+      if(replace) Store.data.holdings=hs;
+      else { for(const h of hs){ const i=Store.data.holdings.findIndex(x=>x.code===h.code); if(i>=0) Store.data.holdings[i]=h; else Store.data.holdings.push(h); } }
+      Store.save(); UI.render(); poll(); xmsg(`${hs.length}개 종목을 불러왔습니다.`);
+    }catch(e){ xmsg("불러오지 못했습니다: "+e.message); }
+  };
+  $("#btnXferMerge").onclick=()=>ximport(false);
+  $("#btnXferReplace").onclick=()=>ximport(true);
   $("#btnTest").onclick=()=>{ Announcer.unlock(); Announcer.say("안녕하세요. 주가 아나운서입니다. 삼성전자, 3분 사이 1.8퍼센트 급등했습니다. 현재가 7만 2천 원, 수익률 플러스 5.2퍼센트입니다.",{dir:1,prio:2}); };
 }
 let wakeLock=null;
