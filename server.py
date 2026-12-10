@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+주가 아나운서 (Stock Announcer) - 로컬 프록시 서버
+-------------------------------------------------
+* 설치할 패키지 없음 (Python 3.8+ 표준 라이브러리만 사용)
+* 브라우저는 네이버 증권 API를 직접 부를 수 없으므로(CORS), 이 서버가
+  대신 받아서 공통 형식(JSON)으로 바꿔 돌려줍니다.
+* 실행:  python server.py        -> http://localhost:8765 열기
+         python server.py 9000   -> 포트 지정
+
+[주의] 네이버 증권 API는 공개 문서가 없는 비공식 엔드포인트입니다.
+       응답 형식이 바뀔 수 있으며, 개인적 용도로만 사용하세요.
+       과도한 호출을 막기 위해 1.5초 캐시를 둡니다.
+"""
+import json
+import os
+import sys
+import time
+import threading
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATIC = os.path.join(HERE, "static")
+PORT = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].isdigit() else 8765
+
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+
+# 네이버 엔드포인트 (비공식, 2026-12 기준 공개 자료로 확인한 경로)
+NEW_STOCK = "https://polling.finance.naver.com/api/realtime/domestic/stock/{code}"
+NEW_INDEX = "https://polling.finance.naver.com/api/realtime/domestic/index/{code}"
+OLD_STOCK = "https://polling.finance.naver.com/api/realtime?query=SERVICE_ITEM:{codes}"
+SEARCH = "https://ac.stock.naver.com/ac?q={q}&target=stock"
+
+_cache = {}
+_cache_lock = threading.Lock()
+CACHE_SEC = 1.5
+_pool = ThreadPoolExecutor(max_workers=8)
+
+
+# ---------------------------------------------------------------- helpers
+def http_get(url, timeout=6):
+    with _cache_lock:
+        hit = _cache.get(url)
+        if hit and time.time() - hit[0] < CACHE_SEC:
+            return hit[1]
+    req = urllib.request.Request(url, headers={
+        "User-Agent": UA,
+        "Referer": "https://finance.naver.com/",
+        "Accept": "application/json, text/plain, */*",
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read()
+        ctype = r.headers.get("Content-Type", "")
+    enc = "euc-kr" if "euc-kr" in ctype.lower() else "utf-8"
+    try:
+        text = raw.decode(enc)
+    except UnicodeDecodeError:
+        text = raw.decode("euc-kr", errors="replace")
+    data = json.loads(text)
+    with _cache_lock:
+        _cache[url] = (time.time(), data)
+    return data
+
+
+def num(v):
+    """'71,000' / '-1.25' / 71000 / None -> float | None"""
+    if v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = str(v).replace(",", "").replace("%", "").replace("+", "").strip()
+    if s in ("", "-", "N/A"):
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+# 네이버 등락 코드: 1 상한, 2 상승, 3 보합, 4 하한, 5 하락
+DIR = {"1": ("upper", 1), "2": ("up", 1), "3": ("flat", 0), "4": ("lower", -1), "5": ("down", -1),
+       "UPPER_LIMIT": ("upper", 1), "RISING": ("up", 1), "EVEN": ("flat", 0),
+       "LOWER_LIMIT": ("lower", -1), "FALLING": ("down", -1)}
+
+
+def signed(value, sign):
+    if value is None:
+        return None
+    if sign == 0:
+        return 0.0
+    return abs(value) * sign
+
+
+# ------------------------------------------------------------ normalizers
+def norm_new(d):
+    """polling.finance.naver.com/api/realtime/domestic/stock/{code} 의 datas[0]"""
+    cp = d.get("compareToPreviousPrice") or {}
+    code = str(cp.get("code") or cp.get("name") or "")
+    state, sign = DIR.get(code, (None, None))
+    price = num(d.get("closePrice"))
+    change = num(d.get("compareToPreviousClosePrice"))
+    rate = num(d.get("fluctuationsRatio"))
+    if sign is None:  # 코드가 없으면 값의 부호를 그대로 사용
+        sign = (1 if (change or 0) > 0 else -1 if (change or 0) < 0 else 0)
+        state = {1: "up", -1: "down", 0: "flat"}[sign]
+    change, rate = signed(change, sign), signed(rate, sign)
+    q = {
+        "code": d.get("itemCode") or d.get("symbolCode"),
+        "name": d.get("stockName") or d.get("indexName") or d.get("itemName"),
+        "price": price, "change": change, "changeRate": rate, "state": state,
+        "open": num(d.get("openPrice")), "high": num(d.get("highPrice")), "low": num(d.get("lowPrice")),
+        "volume": num(d.get("accumulatedTradingVolume")),
+        "value": num(d.get("accumulatedTradingValue")),
+        "prevClose": (price - change) if (price is not None and change is not None) else None,
+        "marketStatus": d.get("marketStatus"),
+        "tradedAt": d.get("localTradedAt"),
+        "nxt": None,
+    }
+    # 넥스트레이드(NXT) 프리/애프터마켓 정보가 있으면 함께 전달
+    om = d.get("overMarketPriceInfo")
+    if isinstance(om, dict) and om.get("overPrice"):
+        ocp = om.get("compareToPreviousPrice") or {}
+        _, osign = DIR.get(str(ocp.get("code") or ocp.get("name") or ""), (None, 1))
+        q["nxt"] = {
+            "price": num(om.get("overPrice")),
+            "change": signed(num(om.get("compareToPreviousClosePrice")), osign),
+            "changeRate": signed(num(om.get("fluctuationsRatio")), osign),
+            "status": om.get("overMarketStatus"),
+            "session": om.get("tradingSessionType"),
+        }
+    return q
+
+
+def norm_old(d):
+    """구형 API(SERVICE_ITEM) 의 result.areas[0].datas[i]"""
+    state, sign = DIR.get(str(d.get("rf")), ("flat", 0))
+    price = num(d.get("nv"))
+    return {
+        "code": d.get("cd"), "name": d.get("nm"), "price": price,
+        "change": signed(num(d.get("cv")), sign), "changeRate": signed(num(d.get("cr")), sign),
+        "state": state, "open": num(d.get("ov")), "high": num(d.get("hv")), "low": num(d.get("lv")),
+        "volume": num(d.get("aq")), "value": num(d.get("aa")), "prevClose": num(d.get("sv")),
+        "marketStatus": d.get("ms"), "tradedAt": None, "nxt": None,
+    }
+
+
+def fetch_one_new(code):
+    data = http_get(NEW_STOCK.format(code=code))
+    datas = data.get("datas") or []
+    return norm_new(datas[0]) if datas else None
+
+
+def fetch_quotes(codes):
+    errors = []
+    out = {}
+    # 1) 신형 API (종목별 병렬)
+    for code, res in zip(codes, _pool.map(_safe(fetch_one_new), codes)):
+        if isinstance(res, dict):
+            out[code] = res
+        elif res is not None:
+            errors.append(f"{code}: {res}")
+    # 2) 실패한 종목은 구형 API로 재시도
+    missing = [c for c in codes if c not in out]
+    if missing:
+        try:
+            data = http_get(OLD_STOCK.format(codes=",".join(missing)))
+            for d in data["result"]["areas"][0]["datas"]:
+                q = norm_old(d)
+                out[q["code"]] = q
+        except Exception as e:  # noqa
+            errors.append(f"legacy: {e}")
+    return [out[c] for c in codes if c in out], errors
+
+
+def _safe(fn):
+    def w(*a):
+        try:
+            return fn(*a)
+        except Exception as e:  # noqa
+            return str(e)
+    return w
+
+
+def fetch_indices():
+    res = {}
+    for code in ("KOSPI", "KOSDAQ"):
+        try:
+            data = http_get(NEW_INDEX.format(code=code))
+            d = (data.get("datas") or [None])[0]
+            if d:
+                q = norm_new(d)
+                q["code"], q["name"] = code, code
+                res[code] = q
+        except Exception as e:  # noqa
+            res[code] = {"code": code, "error": str(e)}
+    return res
+
+
+def search(q):
+    items = []
+    try:
+        data = http_get(SEARCH.format(q=urllib.parse.quote(q)))
+        for it in data.get("items", []):
+            if isinstance(it, dict):
+                if it.get("nationCode") not in (None, "KOR"):
+                    continue
+                items.append({"code": it.get("code"), "name": it.get("name"),
+                              "market": it.get("typeName") or it.get("typeCode") or ""})
+            elif isinstance(it, list):  # 아주 옛 형식 대비
+                for row in it:
+                    if isinstance(row, list) and len(row) >= 2:
+                        items.append({"code": str(row[0][0] if isinstance(row[0], list) else row[0]),
+                                      "name": str(row[1][0] if isinstance(row[1], list) else row[1]),
+                                      "market": ""})
+    except Exception:
+        pass
+    # 6자리 코드를 직접 입력한 경우 시세 API로 이름 확인
+    if not items and q.isdigit() and len(q) == 6:
+        qs, _ = fetch_quotes([q])
+        if qs:
+            items.append({"code": q, "name": qs[0]["name"], "market": ""})
+    return items[:10]
+
+
+# ------------------------------------------------------------- HTTP server
+class Handler(SimpleHTTPRequestHandler):
+    def __init__(self, *a, **kw):
+        super().__init__(*a, directory=STATIC, **kw)
+
+    def log_message(self, fmt, *args):  # 조용히
+        first = str(args[0]) if args else ""
+        if "/api/" not in first:
+            super().log_message(fmt, *args)
+
+    def _json(self, obj, status=200):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(u.query)
+        try:
+            if u.path == "/api/quotes":
+                codes = [c.strip() for c in qs.get("codes", [""])[0].split(",") if c.strip()]
+                codes = [c for c in codes if c.isalnum() and len(c) <= 12][:40]
+                quotes, errors = fetch_quotes(codes) if codes else ([], [])
+                want_idx = qs.get("indices", ["1"])[0] == "1"
+                return self._json({"ok": bool(quotes) or not codes, "source": "naver",
+                                   "time": int(time.time() * 1000), "quotes": quotes,
+                                   "indices": fetch_indices() if want_idx else None,
+                                   "errors": errors})
+            if u.path == "/api/search":
+                q = qs.get("q", [""])[0].strip()[:30]
+                return self._json({"ok": True, "items": search(q) if q else []})
+            if u.path == "/api/raw":
+                # 진단용: 네이버 원본 응답을 그대로 보여줌 (필드 확인용)
+                code = qs.get("code", ["005930"])[0].strip()[:12]
+                if not code.isalnum():
+                    return self._json({"ok": False, "error": "bad code"}, 400)
+                return self._json({"ok": True, "url": NEW_STOCK.format(code=code),
+                                   "raw": http_get(NEW_STOCK.format(code=code))})
+            if u.path == "/api/ping":
+                return self._json({"ok": True, "server": "stock-announcer", "version": 1})
+        except Exception as e:  # noqa
+            return self._json({"ok": False, "error": str(e)}, 502)
+        return super().do_GET()
+
+
+def main():
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    try:
+        srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    except OSError as e:
+        print(f"[오류] 포트 {PORT}을(를) 열 수 없습니다: {e}")
+        print(f"이미 실행 중이면 브라우저에서 http://localhost:{PORT} 를 여세요.")
+        print("다른 포트로 실행: python server.py 9000")
+        sys.exit(1)
+    url = f"http://localhost:{PORT}"
+    print("=" * 52)
+    print("  주가 아나운서 로컬 서버가 시작되었습니다")
+    print(f"  브라우저에서 열기:  {url}")
+    print("  종료: Ctrl + C")
+    print("=" * 52)
+    if "--no-browser" not in sys.argv:
+        try:
+            import webbrowser
+            threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+        except Exception:
+            pass
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\n종료합니다.")
+
+
+if __name__ == "__main__":
+    main()
