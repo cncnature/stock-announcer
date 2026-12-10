@@ -250,6 +250,7 @@ const LS_KEY = "stockAnnouncer.v1";
 const DEFAULT_SETTINGS = {
   voiceURI: "", rate: 0.95, pitch: 1.0, volume: 1.0, earcon: true,
   dataMode: "auto",          // auto | live | demo
+  apiBase: "",                // 시세 중계 주소 (비우면 같은 서버의 /api = server.py). GitHub Pages에선 Cloudflare Worker 주소
   pollSec: 3,
   budgetPerHour: 20,          // 시간당 음성 알림 상한(긴급 제외)
   fuseMs: 1500,               // 이 시간 안에 생긴 알림은 한 문장으로 묶음
@@ -388,7 +389,7 @@ const Source = {
     const tryLive = want==="live" || this.mode==="live" || ++this.sinceRetry>=20;
     if(tryLive){
       try{
-        const r = await fetch(`/api/quotes?codes=${codes.join(",")}&indices=1`, {cache:"no-store"});
+        const r = await fetch(`${apiBase()}/api/quotes?codes=${codes.join(",")}&indices=1`, {cache:"no-store"});
         const j = await r.json();
         if(!j.ok) throw new Error((j.errors||[]).join("; ")||j.error||"응답 오류");
         this.mode="live"; this.liveFails=0; this.sinceRetry=0; return j;
@@ -401,7 +402,7 @@ const Source = {
   },
   async search(q){
     if(this.mode==="live" && S().dataMode!=="demo"){
-      try{ const r = await fetch(`/api/search?q=${encodeURIComponent(q)}`); const j = await r.json(); if(j.items?.length) return j.items; }catch(e){}
+      try{ const r = await fetch(`${apiBase()}/api/search?q=${encodeURIComponent(q)}`); const j = await r.json(); if(j.items?.length) return j.items; }catch(e){}
     }
     return Demo.search(q);
   }
@@ -559,7 +560,7 @@ const Sync = {
     const g = await this.api("/gists", {method:"POST", body:JSON.stringify({description:"주가 아나운서 · 내 종목 (자동 동기화, 비밀)", public:false, files:{[SYNC_FILE]:{content:this.payload()}}})});
     this.st.gistId=g.id; this.st.syncedAt=Date.now(); this.lastPushed=this.holdingsJson(); this.saveSt(); return "created";
   },
-  payload(){ return JSON.stringify({app:"stock-announcer", v:1, savedAt:new Date().toISOString(), holdings:JSON.parse(this.holdingsJson())}, null, 2); },
+  payload(){ return JSON.stringify({app:"stock-announcer", v:1, savedAt:new Date().toISOString(), apiBase:S().apiBase||"", holdings:JSON.parse(this.holdingsJson())}, null, 2); },
   async push(){
     if(!this.on()) return;
     const hj=this.holdingsJson(); if(hj===this.lastPushed) return;
@@ -572,6 +573,8 @@ const Sync = {
     if(!f) throw new Error("동기화 파일이 없습니다");
     const text = f.truncated ? await (await fetch(f.raw_url)).text() : f.content;
     const d = JSON.parse(text);
+    // 중계 주소도 함께 동기화: 이 기기에 없으면 받아서 사용 (PC는 비워 두면 server.py 사용)
+    if(d.apiBase && !S().apiBase && onStaticHost()){ S().apiBase=d.apiBase; Source.sinceRetry=99; }
     if(Array.isArray(d.holdings)){
       this.quiet=true; Store.data.holdings=d.holdings.filter(h=>h&&h.code); Store.save(); this.quiet=false;
       this.lastPushed=this.holdingsJson();
@@ -957,7 +960,9 @@ const UI = {
     const p=$("#srcPill"); p.className="pill "+(src==="live"?"live":"demo");
     p.textContent = src==="live" ? "● 네이버 실시간" : "● 데모 시세";
     const b=$("#banner");
-    if(src==="demo" && S().dataMode!=="demo"){ b.style.display="block"; b.innerHTML="로컬 서버에 연결되지 않아 <b>데모 시세</b>(가상 데이터)로 보여주고 있습니다. 실제 시세는 <code>python server.py</code> 실행 후 <code>http://localhost:8765</code>로 여세요."+(Source.lastErr?` <span class="muted">(${esc(String(Source.lastErr).slice(0,90))}…)</span>`:""); }
+    if(src==="demo" && S().dataMode!=="demo"){ b.style.display="block"; b.innerHTML = onStaticHost()
+        ? (S().apiBase ? "시세 중계 서버에 연결하지 못해 <b>데모 시세</b>(가상 데이터)로 보여주고 있습니다. 설정 → 시세 중계 주소를 확인해 주세요." : "이 페이지(GitHub Pages)는 지금 <b>데모 시세</b>(가상 데이터)입니다. 실제 시세를 보려면 설정 → <b>시세 중계 주소</b>에 Cloudflare Worker 주소를 넣으세요.")
+        : "로컬 서버에 연결되지 않아 <b>데모 시세</b>(가상 데이터)로 보여주고 있습니다. 실제 시세는 <code>python server.py</code> 실행 후 <code>http://localhost:8765</code>로 여세요."+(Source.lastErr?` <span class="muted">(${esc(String(Source.lastErr).slice(0,90))}…)</span>`:""); }
     else b.style.display="none";
   }
 };
@@ -977,6 +982,9 @@ function sayDecimals(text){
 function josa(w,a,b){ const c=String(w).trim().slice(-1), code=c.charCodeAt(0);
   let jong = code>=0xAC00&&code<=0xD7A3 ? (code-0xAC00)%28>0 : /[013678lmnLMN]$/.test(c);
   return w+(jong?a:b); }
+/* 시세 API 주소: 설정값이 있으면 그 주소(Cloudflare Worker), 없으면 같은 서버(server.py) */
+function apiBase(){ return String(S().apiBase||"").trim().replace(/\/+$/,""); }
+function onStaticHost(){ return /github\.io$/i.test(location.hostname) || location.protocol==="file:"; }
 function esc(s){ return String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"})[c]); }
 
 /* ------------------------------ Main loop ------------------------------ */
@@ -1116,7 +1124,11 @@ function renderSettings(){
   <div class="grid2">
     <div class="field"><label>시세 모드</label><select data-path="dataMode"><option value="auto" ${s.dataMode==="auto"?"selected":""}>자동 (실시간, 실패 시 데모)</option><option value="live" ${s.dataMode==="live"?"selected":""}>실시간만</option><option value="demo" ${s.dataMode==="demo"?"selected":""}>데모 (가상 시세)</option></select></div>
     <div class="field"><label>갱신 주기(초, 장중)</label><input type="number" min="2" max="60" data-path="pollSec" value="${s.pollSec}"></div>
-  </div>`;
+  </div>
+  <div class="field"><label>시세 중계 주소 (GitHub Pages용 · PC에서 server.py로 쓸 땐 비워 두세요)</label>
+    <div style="display:flex;gap:8px"><input id="apiBaseIn" value="${esc(s.apiBase||"")}" placeholder="예) https://stock-announcer-api.내아이디.workers.dev" style="flex:1">
+    <button class="btn sm" id="apiTest">저장·연결 확인</button></div>
+    <small class="muted" id="apiMsg">${s.apiBase?"현재: "+esc(s.apiBase):"비어 있음 → 같은 주소의 server.py 사용"}</small></div>`;
   $("#setBody").querySelectorAll("[data-path]").forEach(el=>{
     el.onchange = el.oninput = ()=>{
       const path=el.dataset.path.split("."); let o=s; for(let k=0;k<path.length-1;k++) o=o[path[k]];
@@ -1131,6 +1143,17 @@ function renderSettings(){
   });
   // 종목 옮기기: base64(UTF-8 JSON). 원본 JSON(내보내기 파일 내용)도 받아줌
   renderSync();
+  $("#apiTest").onclick=async()=>{
+    let v=$("#apiBaseIn").value.trim().replace(/\/+$/,""); if(v && !/^https?:\/\//.test(v)) v="https://"+v;
+    const msg=t=>$("#apiMsg").textContent=t;
+    if(!v){ S().apiBase=""; Store.save(); Source.sinceRetry=99; msg("비웠습니다. 같은 주소의 server.py를 사용합니다."); return; }
+    msg("연결 확인 중…");
+    try{ const r=await fetch(v+"/api/quotes?codes=005930&indices=0",{cache:"no-store"}); const j=await r.json();
+      if(!j.ok||!j.quotes?.length) throw new Error((j.errors||[]).join("; ")||j.error||"시세 없음");
+      S().apiBase=v; $("#apiBaseIn").value=v; Store.save(); Source.sinceRetry=99; Source.mode="live"; startTimer(); poll();
+      msg(`연결 성공: ${j.quotes[0].name} ${Fmt.won(j.quotes[0].price)}원. 저장했습니다.`); }
+    catch(e){ msg("연결 실패: "+e.message+" (주소와 Worker 배포 상태를 확인하세요)"); }
+  };
   const xmsg=t=>{ $("#xferMsg").textContent=t; };
   $("#btnXferMake").onclick=async()=>{
     const json=JSON.stringify({v:1, holdings:Store.data.holdings.map(({code,name,market,avg,qty,target,stop,muted})=>({code,name,market,avg,qty,target,stop,muted}))});

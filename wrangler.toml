@@ -1,0 +1,5 @@
+# Cloudflare Workers 배포 설정 (시세 중계 서버)
+# Cloudflare 대시보드에서 이 저장소를 가져오면(Import a repository) 이 파일대로 자동 배포됩니다.
+name = "stock-announcer-api"
+main = "worker/worker.js"
+compatibility_date = "2026-12-01"
