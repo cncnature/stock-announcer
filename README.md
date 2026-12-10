@@ -17,6 +17,13 @@ python server.py        # Windows는 start.bat 더블클릭
 
 **GitHub Pages 데모**: 저장소 Settings → Pages → Source를 *GitHub Actions*로 두면 `static/`이 웹에 배포되어 설치 없이 **데모 시세(가상 데이터)**로 화면·음성을 체험할 수 있습니다. 네이버 실시간 시세는 브라우저 보안(CORS) 때문에 Pages에서는 받을 수 없고, 로컬에서 `server.py`를 실행해야 합니다. (비공개 저장소의 Pages는 GitHub 유료 플랜 필요)
 
+### GitHub 로그인으로 종목 동기화
+설정 → **☁ GitHub 로그인**에서 GitHub 토큰(권한은 `gist`만)으로 로그인하면, 내 계정의 **비밀 Gist** 하나에 종목·평균가·수량·목표가·손절가를 저장합니다. PC(`localhost`)와 GitHub Pages, 다른 PC 어디서 열든 같은 목록을 쓰고, 수정하면 자동 저장됩니다.
+- 토큰 만들기: https://github.com/settings/tokens/new?scopes=gist&description=stock-announcer
+- 토큰은 그 브라우저의 localStorage에만 저장되고, 요청은 브라우저에서 api.github.com으로만 갑니다.
+- 비밀 Gist는 검색·목록에 나오지 않지만 주소를 아는 사람은 볼 수 있습니다(완전 비공개 아님).
+- 음성·알림 규칙 설정은 기기마다 따로 유지됩니다.
+
 ## 1. 실행 방법 (3분)
 
 1. **Python 설치** (이미 있으면 생략): https://www.python.org/downloads/ → 설치 화면에서 *Add Python to PATH* 체크

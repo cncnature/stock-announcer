@@ -141,6 +141,7 @@ footer{color:var(--muted);font-size:11px;text-align:center;padding:10px 18px 30p
     <span class="pill" id="mktStatus">-</span>
     <span class="pill num" id="clock">--:--:--</span>
     <span class="pill" id="srcPill">연결 중</span>
+    <span class="pill" id="syncPill" style="display:none;cursor:pointer" title="GitHub 동기화 상태 (클릭: 설정)"></span>
     <div class="idx" id="indices"></div>
     <div class="spacer"></div>
     <button class="btn" id="btnBrief" title="지금 계좌 브리핑 듣기 (B)">🗞 브리핑</button>
@@ -285,7 +286,7 @@ const Store = {
     if(s.rules.pnl.steps==="3,5,10,20,30,50") s.rules.pnl.steps=DEFAULT_SETTINGS.rules.pnl.steps;
     return this.data;
   },
-  save(){ localStorage.setItem(LS_KEY, JSON.stringify(this.data)); }
+  save(){ localStorage.setItem(LS_KEY, JSON.stringify(this.data)); if(typeof Sync!=="undefined") Sync.schedule(); }
 };
 const S = () => Store.data.settings;
 
@@ -522,6 +523,75 @@ const Announcer = {
   },
   skip(){ this.gen++; speechSynthesis.cancel(); this.done(); },
   stopAll(){ this.gen++; this.queue=[]; this.pending=[]; speechSynthesis.cancel(); clearTimeout(this.watchdog); clearInterval(this.keepAlive); this.speaking=false; $("#anchorBox").classList.remove("speaking"); }
+};
+
+/* ------------------------------ Sync (GitHub 로그인 · 비밀 Gist 동기화) ------------------------------
+   GitHub 개인 토큰(gist 권한만)으로 로그인하면, 내 계정의 비밀(secret) Gist 하나에 종목 목록을 저장하고
+   PC(localhost)·GitHub Pages·다른 PC 어디서 열든 같은 목록을 불러옵니다.
+   - 서버 없이 브라우저가 api.github.com 에 직접 요청 (GitHub API는 CORS 허용)
+   - 토큰은 이 브라우저의 localStorage 에만 저장. 다른 곳으로 보내지 않음
+   - 비밀 Gist는 검색·목록에 안 나오지만, 주소를 아는 사람은 볼 수 있음(완전 비공개는 아님)
+   - 동기화 대상: 종목·평균가·수량·목표가·손절가 (음성·규칙 설정은 기기별로 유지) */
+const SYNC_FILE = "stock-announcer-holdings.json";
+const Sync = {
+  KEY: LS_KEY+".sync", st:{}, timer:null, quiet:false, lastPushed:"",
+  load(){ try{ this.st = JSON.parse(localStorage.getItem(this.KEY)) || {}; }catch(e){ this.st={}; } },
+  saveSt(){ localStorage.setItem(this.KEY, JSON.stringify(this.st)); this.pill(); },
+  on(){ return !!(this.st.token && this.st.gistId); },
+  async api(path, opt={}){
+    const r = await fetch("https://api.github.com"+path, {...opt, headers:{Authorization:"Bearer "+this.st.token, Accept:"application/vnd.github+json", "X-GitHub-Api-Version":"2022-11-28", ...(opt.body?{"Content-Type":"application/json"}:{})}});
+    if(r.status===401) throw new Error("토큰이 올바르지 않거나 만료되었습니다");
+    if(r.status===403||r.status===404) throw new Error("토큰에 gist 권한이 없습니다 (권한 확인)");
+    if(!r.ok) throw new Error("GitHub 응답 "+r.status);
+    return r.json();
+  },
+  holdingsJson(){ return JSON.stringify(Store.data.holdings.map(({code,name,market,avg,qty,target,stop,muted})=>({code,name,market,avg,qty,target,stop,muted:!!muted}))); },
+  async login(token){
+    this.st = {token:token.trim()};
+    const u = await this.api("/user"); this.st.login = u.login;
+    let gid=null;
+    for(let page=1; page<=5 && !gid; page++){
+      const gs = await this.api(`/gists?per_page=100&page=${page}`);
+      const g = gs.find(g=>g.files && g.files[SYNC_FILE]); if(g) gid=g.id;
+      if(gs.length<100) break;
+    }
+    if(gid){ this.st.gistId=gid; this.saveSt(); await this.pull(); return "found"; }
+    const g = await this.api("/gists", {method:"POST", body:JSON.stringify({description:"주가 아나운서 · 내 종목 (자동 동기화, 비밀)", public:false, files:{[SYNC_FILE]:{content:this.payload()}}})});
+    this.st.gistId=g.id; this.st.syncedAt=Date.now(); this.lastPushed=this.holdingsJson(); this.saveSt(); return "created";
+  },
+  payload(){ return JSON.stringify({app:"stock-announcer", v:1, savedAt:new Date().toISOString(), holdings:JSON.parse(this.holdingsJson())}, null, 2); },
+  async push(){
+    if(!this.on()) return;
+    const hj=this.holdingsJson(); if(hj===this.lastPushed) return;
+    await this.api(`/gists/${this.st.gistId}`, {method:"PATCH", body:JSON.stringify({files:{[SYNC_FILE]:{content:this.payload()}}})});
+    this.lastPushed=hj; this.st.syncedAt=Date.now(); this.st.err=""; this.saveSt();
+  },
+  async pull(){
+    if(!this.on()) return 0;
+    const g = await this.api(`/gists/${this.st.gistId}`), f=g.files[SYNC_FILE];
+    if(!f) throw new Error("동기화 파일이 없습니다");
+    const text = f.truncated ? await (await fetch(f.raw_url)).text() : f.content;
+    const d = JSON.parse(text);
+    if(Array.isArray(d.holdings)){
+      this.quiet=true; Store.data.holdings=d.holdings.filter(h=>h&&h.code); Store.save(); this.quiet=false;
+      this.lastPushed=this.holdingsJson();
+    }
+    this.st.syncedAt=Date.now(); this.st.err=""; this.saveSt();
+    return (d.holdings||[]).length;
+  },
+  schedule(){
+    if(this.quiet || !this.on()) return;
+    clearTimeout(this.timer);
+    this.timer=setTimeout(()=>this.push().catch(e=>{ this.st.err=e.message; this.saveSt(); }), 2500);
+  },
+  logout(){ this.st={}; this.saveSt(); },
+  pill(){
+    const p=document.getElementById("syncPill"); if(!p) return;
+    if(!this.on()){ p.style.display="none"; return; }
+    p.style.display=""; p.className="pill "+(this.st.err?"demo":"live");
+    p.textContent = this.st.err ? "☁ 동기화 오류" : "☁ "+(this.st.login||"GitHub");
+    p.title = this.st.err ? this.st.err : "GitHub 동기화됨 · "+(this.st.syncedAt?new Date(this.st.syncedAt).toLocaleTimeString("ko-KR",{timeZone:"Asia/Seoul"}):"");
+  }
 };
 
 /* ------------------------------ Strength (추정 체결강도) ------------------------------
@@ -1029,6 +1099,9 @@ function renderSettings(){
   <div class="rule"><div class="d">거래량 급증<small>직전 구간 평균 대비 N배 이상 체결</small></div>${nb("rules.volume.mult",R.volume.mult,1)}배 ${sw("rules.volume.on",R.volume.on)}</div>
   <div class="rule"><div class="d">시장 대비 문구<small>코스피와 N%p 이상 다르게 움직이면 “시장보다 강함/약함”을 덧붙임</small></div>${nb("rules.relative.gap",R.relative.gap,0.5)}%p ${sw("rules.relative.on",R.relative.on)}</div>
 
+  <h4>☁ GitHub 로그인 · 종목 자동 동기화</h4>
+  <div id="syncBox"></div>
+
   <h4>📦 내 종목 옮기기 (다른 PC · 브라우저)</h4>
   <div class="muted" style="font-size:12px;margin-bottom:6px">종목·평균가·수량·목표가·손절가를 코드 한 줄로 만듭니다. 이 코드를 다른 곳의 같은 칸에 붙여넣고 ‘불러오기’를 누르세요. 코드는 이 PC 밖으로 전송되지 않습니다.</div>
   <textarea id="xferBox" rows="3" style="width:100%;background:var(--bg);border:1px solid var(--line);border-radius:9px;padding:8px;color:var(--text);font:12px var(--mono)" placeholder="여기에 코드를 붙여넣으세요"></textarea>
@@ -1057,6 +1130,7 @@ function renderSettings(){
     };
   });
   // 종목 옮기기: base64(UTF-8 JSON). 원본 JSON(내보내기 파일 내용)도 받아줌
+  renderSync();
   const xmsg=t=>{ $("#xferMsg").textContent=t; };
   $("#btnXferMake").onclick=async()=>{
     const json=JSON.stringify({v:1, holdings:Store.data.holdings.map(({code,name,market,avg,qty,target,stop,muted})=>({code,name,market,avg,qty,target,stop,muted}))});
@@ -1083,6 +1157,32 @@ function renderSettings(){
   $("#btnXferReplace").onclick=()=>ximport(true);
   $("#btnTest").onclick=()=>{ Announcer.unlock(); Announcer.say("안녕하세요. 주가 아나운서입니다. 삼성전자, 3분 사이 1.8퍼센트 급등했습니다. 현재가 7만 2천 원, 수익률 플러스 5.2퍼센트입니다.",{dir:1,prio:2}); };
 }
+function renderSync(){
+  const box=$("#syncBox"); if(!box) return; const st=Sync.st;
+  const t=st.syncedAt?new Date(st.syncedAt).toLocaleString("ko-KR",{timeZone:"Asia/Seoul",month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"}):"-";
+  if(Sync.on()){
+    box.innerHTML=`<div class="rule"><div class="d"><b>${esc(st.login)}</b> 계정으로 로그인됨<small>마지막 동기화 ${t}. 종목을 추가·수정·삭제하면 2~3초 뒤 자동 저장되고, 다른 곳에서 열면 자동으로 불러옵니다.${st.err?` <span class="up">오류: ${esc(st.err)}</span>`:""}</small></div></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px"><button class="btn sm" id="syPush">지금 저장</button><button class="btn sm" id="syPull">지금 불러오기</button>
+      <a class="btn sm" href="https://gist.github.com/${encodeURIComponent(st.login)}/${encodeURIComponent(st.gistId)}" target="_blank" rel="noopener">저장된 Gist 보기</a><button class="btn sm" id="syOut">로그아웃</button><span class="muted" id="syMsg" style="font-size:12px;align-self:center"></span></div>`;
+    const m=x=>$("#syMsg").textContent=x;
+    $("#syPush").onclick=async()=>{ try{ Sync.lastPushed=""; await Sync.push(); m("저장했습니다."); renderSync(); }catch(e){ m(e.message); } };
+    $("#syPull").onclick=async()=>{ try{ const n=await Sync.pull(); UI.render(); poll(); m(n+"개 종목을 불러왔습니다."); }catch(e){ m(e.message); } };
+    $("#syOut").onclick=()=>{ Sync.logout(); renderSync(); };
+  } else {
+    box.innerHTML=`<div class="muted" style="font-size:12px;margin-bottom:6px">GitHub 토큰으로 로그인하면 내 GitHub 계정의 <b>비밀 Gist</b>에 종목을 저장해, PC와 GitHub Pages 어디서 열든 같은 목록을 씁니다.
+      <a href="https://github.com/settings/tokens/new?scopes=gist&description=stock-announcer" target="_blank" rel="noopener" style="color:var(--accent)">① 토큰 만들기 (gist 권한만 체크 → Generate)</a> → ② 아래에 붙여넣고 로그인.
+      토큰은 이 브라우저에만 저장됩니다.</div>
+      <div style="display:flex;gap:8px"><input id="syTok" type="password" placeholder="ghp_로 시작하는 토큰" style="flex:1;background:var(--bg);border:1px solid var(--line);border-radius:9px;padding:7px 10px" autocomplete="off">
+      <button class="btn sm primary" id="syIn">로그인</button></div><div class="muted" id="syMsg" style="font-size:12px;margin-top:6px"></div>`;
+    $("#syIn").onclick=async()=>{
+      const tok=$("#syTok").value.trim(); if(!tok){ $("#syMsg").textContent="토큰을 붙여넣어 주세요."; return; }
+      $("#syMsg").textContent="로그인 중…";
+      try{ const r=await Sync.login(tok); UI.render(); poll(); renderSync();
+        $("#syMsg") && ($("#syMsg").textContent = r==="found" ? "기존에 저장된 종목을 불러왔습니다." : "새 동기화 공간을 만들고 현재 종목을 저장했습니다."); }
+      catch(e){ Sync.logout(); $("#syMsg").textContent="로그인 실패: "+e.message; }
+    };
+  }
+}
 let wakeLock=null;
 async function applyWakeLock(){
   try{ if(S().wakeLock && "wakeLock" in navigator){ wakeLock = await navigator.wakeLock.request("screen"); } else if(wakeLock){ await wakeLock.release(); wakeLock=null; } }catch(e){}
@@ -1101,6 +1201,9 @@ function init(){
                          {code:"000660",name:"SK하이닉스",market:"KOSPI",avg:185000,qty:10,target:null,stop:null}];
     localStorage.setItem(LS_KEY+".seen","1"); Store.save();
   }
+  // 동기화는 첫 실행 예시 종목을 넣은 뒤에 시작 (예시가 Gist를 덮어쓰지 않도록)
+  Sync.load(); Sync.pill();
+  if(Sync.on()) Sync.pull().then(()=>{ UI.render(); poll(); }).catch(e=>{ Sync.st.err=e.message; Sync.saveSt(); });
   speechSynthesis.onvoiceschanged = ()=>Announcer.pickVoice(); Announcer.pickVoice();
   $("#btnStart").onclick=()=>{ $("#unlock").remove(); setVoice(true); applyWakeLock();
     setTimeout(()=>Announcer.say("주가 아나운서를 시작합니다. "+(Clock.session().active?"지금은 "+Clock.session().label+" 시간입니다. 중요한 변화가 생기면 바로 알려드리겠습니다.":"지금은 "+Clock.session().label+" 상태입니다. 장이 열리면 알려드리겠습니다.")), 300); };
@@ -1110,6 +1213,7 @@ function init(){
   $("#btnSkip").onclick=()=>Announcer.skip();
   $("#btnAdd").onclick=()=>openAdd();
   $("#btnSettings").onclick=()=>{ renderSettings(); $("#dlgSet").showModal(); };
+  $("#syncPill").onclick=()=>$("#btnSettings").click();
   $("#btnSave").onclick=saveHolding;
   $("#btnClearFeed").onclick=()=>$("#feed").innerHTML="";
   $("#sortSel").onchange=()=>UI.render();
