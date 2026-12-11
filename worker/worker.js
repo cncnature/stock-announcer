@@ -5,8 +5,8 @@
  * 이 Worker가 네이버 시세를 대신 받아 server.py 와 똑같은 형식(JSON)으로 돌려줍니다.
  *
  * 남용 방지
- *  - 허용 경로만: /api/quotes, /api/search, /api/ping  (그 외 404)
- *  - 네이버의 정해진 주소 3종만 호출 (임의 URL 중계 불가 = 오픈 프록시 아님)
+ *  - 허용 경로만: /api/quotes, /api/search, /api/detail, /api/ping  (그 외 404)
+ *  - 네이버의 정해진 주소(시세·검색·일봉·종목지표)만 호출 (임의 URL 중계 불가 = 오픈 프록시 아님)
  *  - 종목코드 형식 검사, 한 번에 최대 40종목
  *  - 응답 2초 캐시 (같은 요청이 몰려도 네이버 호출은 1번)
  *  - ALLOWED_ORIGINS 에 있는 사이트에서만 브라우저 호출 허용
@@ -25,6 +25,9 @@ const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 const NEW_STOCK = code => `https://polling.finance.naver.com/api/realtime/domestic/stock/${code}`;
 const NEW_INDEX = code => `https://polling.finance.naver.com/api/realtime/domestic/index/${code}`;
 const SEARCH = q => `https://ac.stock.naver.com/ac?q=${encodeURIComponent(q)}&target=stock`;
+const FCHART = code => `https://fchart.stock.naver.com/sise.nhn?symbol=${code}&timeframe=day&count=260&requestType=0`;
+const INTEGRATION = code => `https://m.stock.naver.com/api/stock/${code}/integration`;
+const FRGN = (code, page) => `https://finance.naver.com/item/frgn.naver?code=${code}&page=${page}`;
 const CACHE_SEC = 2;
 
 export default {
@@ -58,6 +61,25 @@ export default {
         return json({ ok: quotes.length > 0 || codes.length === 0, source: "naver", time: Date.now(), quotes, indices, errors }, 200, cors);
       }
 
+      if (url.pathname === "/api/detail") {
+        const code = (url.searchParams.get("code") || "").trim();
+        if (!/^[0-9A-Za-z]{6}$/.test(code)) return json({ ok: false, error: "bad code" }, 400, cors);
+        const out = { ok: true, code, bars: [], info: {}, flows: [], errors: [] };
+        await Promise.all([
+          getText(FCHART(code), ctx, 300).then(t => { out.bars = parseBars(t); }).catch(e => out.errors.push("chart: " + e.message)),
+          getText(INTEGRATION(code), ctx, 60).then(t => { const r = parseIntegration(JSON.parse(t)); out.info = r.info; out.flows = r.flows; }).catch(e => out.errors.push("info: " + e.message)),
+        ]);
+        // 외국인·기관 일별 순매매 (약 40거래일)
+        try {
+          const pages = await Promise.all([1, 2].map(p => getText(FRGN(code, p), ctx, 120).then(parseFrgn).catch(() => [])));
+          const seen = new Set(), rows = [];
+          for (const r of pages.flat()) if (!seen.has(r.date)) { seen.add(r.date); rows.push(r); }
+          if (rows.length) { out.flows = rows; out.flowSource = "frgn"; }
+        } catch (e) { out.errors.push("frgn: " + e.message); }
+        out.ok = out.bars.length > 0 || Object.keys(out.info).length > 0;
+        return json(out, 200, cors);
+      }
+
       if (url.pathname === "/api/search") {
         const q = (url.searchParams.get("q") || "").trim().slice(0, 30);
         if (!q) return json({ ok: true, items: [] }, 200, cors);
@@ -86,8 +108,9 @@ function json(obj, status, headers) {
   });
 }
 
-// 네이버 호출 + 2초 캐시 (Cloudflare Cache API)
-async function getJson(target, ctx) {
+// 네이버 호출 + 캐시 (Cloudflare Cache API). ttl초 동안 같은 주소는 재사용
+async function getJson(target, ctx) { return JSON.parse(await getText(target, ctx, CACHE_SEC)); }
+async function getText(target, ctx, ttl) {
   const cache = caches.default;
   const key = new Request(target);
   let res = await cache.match(key);
@@ -96,11 +119,64 @@ async function getJson(target, ctx) {
     if (!r.ok) throw new Error(`naver ${r.status}`);
     const buf = await r.arrayBuffer();
     const ctype = (r.headers.get("Content-Type") || "").toLowerCase();
-    const text = new TextDecoder(ctype.includes("euc-kr") ? "euc-kr" : "utf-8").decode(buf);
-    res = new Response(text, { headers: { "Content-Type": "application/json", "Cache-Control": `max-age=${CACHE_SEC}` } });
+    let text;
+    try { text = new TextDecoder(ctype.includes("euc-kr") ? "euc-kr" : "utf-8").decode(buf); }
+    catch (e) { text = new TextDecoder("utf-8").decode(buf); }   // euc-kr 미지원 시: 숫자·날짜(ASCII)는 그대로 읽힘
+    res = new Response(text, { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": `max-age=${ttl}` } });
     ctx.waitUntil(cache.put(key, res.clone()));
   }
-  return JSON.parse(await res.text());
+  return await res.text();
+}
+
+// 외국인·기관 순매매 표 (HTML)  [추정: 페이지 구조 변동 가능]
+function parseFrgn(html) {
+  const rows = [];
+  for (const tr of html.split("<tr")) {
+    const m = tr.match(/(\d{4}\.\d{2}\.\d{2})/); if (!m) continue;
+    const cells = [...tr.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map(x => x[1].replace(/<[^>]+>|&nbsp;|\s+/g, "")).filter(Boolean);
+    if (cells.length < 9) continue;
+    const rate = num(cells[cells.length - 1]); if (rate === null || rate > 100) continue;
+    rows.push({ date: m[1].replace(/\./g, ""), close: num(cells[1]), volume: num(cells[cells.length - 5]),
+      inst: num(cells[cells.length - 4]), foreign: num(cells[cells.length - 3]), holdRate: rate });
+  }
+  return rows;
+}
+// 일봉 XML: <item data="날짜|시가|고가|저가|종가|거래량" />
+function parseBars(xml) {
+  const bars = [];
+  for (const m of xml.matchAll(/data="([^"]+)"/g)) {
+    const f = m[1].split("|");
+    if (f.length >= 6 && /^\d+$/.test(f[0])) {
+      const [o, h, l, c, v] = f.slice(1, 6).map(Number);
+      if ([o, h, l, c, v].every(Number.isFinite)) bars.push({ d: f[0], o, h, l, c, v });
+    }
+  }
+  return bars;
+}
+// 종목지표(PER/PBR/52주 등) + 투자자별 매매동향  [추정: 필드명은 바뀔 수 있음]
+const INFO_KEYS = {
+  per: [["per"], ["PER"]], pbr: [["pbr"], ["PBR"]], eps: [["eps"], ["EPS"]], bps: [["bps"], ["BPS"]],
+  div: [["dividendYieldRatio", "dividendYield"], ["배당수익률"]], mcap: [["marketValue"], ["시총", "시가총액"]],
+  foreignRate: [["foreignRate", "foreignerRate"], ["외인소진율", "외국인소진율"]],
+  hi52: [["highPriceOf52Weeks"], ["52주 최고"]], lo52: [["lowPriceOf52Weeks"], ["52주 최저"]],
+  estPer: [["cnsPer"], ["추정PER"]], estEps: [["cnsEps"], ["추정EPS"]],
+};
+function parseIntegration(d) {
+  const info = {}, text = {}, flows = [];
+  for (const it of d.totalInfos || []) {
+    if (!it || typeof it !== "object") continue;
+    const code = String(it.code || ""), key = String(it.key || "");
+    for (const [k, [codes, keys]] of Object.entries(INFO_KEYS)) {
+      if (!(k in info) && (codes.includes(code) || keys.includes(key))) {
+        text[k] = it.value; info[k] = k === "mcap" ? null : num(String(it.value).replace(/[배원]/g, ""));
+      }
+    }
+  }
+  info.text = text;
+  for (const it of (d.dealTrendInfos || []).slice(0, 10)) {
+    if (it && typeof it === "object") flows.push({ date: it.bizdate, foreign: num(it.foreignerPureBuyQuant), inst: num(it.organPureBuyQuant), indiv: num(it.individualPureBuyQuant), foreignRate: it.foreignerHoldRatio ?? null });
+  }
+  return { info, flows };
 }
 
 const num = v => {

@@ -43,10 +43,11 @@ _pool = ThreadPoolExecutor(max_workers=8)
 
 
 # ---------------------------------------------------------------- helpers
-def http_get(url, timeout=6):
+def http_get(url, timeout=6, as_json=True, cache_sec=None):
+    ttl = CACHE_SEC if cache_sec is None else cache_sec
     with _cache_lock:
         hit = _cache.get(url)
-        if hit and time.time() - hit[0] < CACHE_SEC:
+        if hit and time.time() - hit[0] < ttl:
             return hit[1]
     req = urllib.request.Request(url, headers={
         "User-Agent": UA,
@@ -61,7 +62,7 @@ def http_get(url, timeout=6):
         text = raw.decode(enc)
     except UnicodeDecodeError:
         text = raw.decode("euc-kr", errors="replace")
-    data = json.loads(text)
+    data = json.loads(text) if as_json else text
     with _cache_lock:
         _cache[url] = (time.time(), data)
     return data
@@ -201,6 +202,107 @@ def fetch_indices():
     return res
 
 
+# ---------------------------------------------------------------- 종목 상세 (전문가 패널)
+# 일봉: fchart XML (FinanceDataReader 등에서 널리 쓰는 경로)  <item data="날짜|시가|고가|저가|종가|거래량" />
+# 지표: m.stock.naver.com integration (PER/PBR/52주/외인소진율, 투자자별 매매동향)  [추정: 필드명 변동 가능]
+FCHART = "https://fchart.stock.naver.com/sise.nhn?symbol={code}&timeframe=day&count={count}&requestType=0"
+INTEGRATION = "https://m.stock.naver.com/api/stock/{code}/integration"
+INFO_KEYS = {  # 내부키: (네이버 code 후보, 한글 key 후보)
+    "per": (["per"], ["PER"]), "pbr": (["pbr"], ["PBR"]), "eps": (["eps"], ["EPS"]), "bps": (["bps"], ["BPS"]),
+    "div": (["dividendYieldRatio", "dividendYield"], ["배당수익률"]),
+    "mcap": (["marketValue"], ["시총", "시가총액"]),
+    "foreignRate": (["foreignRate", "foreignerRate"], ["외인소진율", "외국인소진율"]),
+    "hi52": (["highPriceOf52Weeks"], ["52주 최고"]), "lo52": (["lowPriceOf52Weeks"], ["52주 최저"]),
+    "estPer": (["cnsPer"], ["추정PER"]), "estEps": (["cnsEps"], ["추정EPS"]),
+}
+
+
+def parse_bars(xml_text):
+    import re
+    bars = []
+    for m in re.finditer(r'data="([^"]+)"', xml_text):
+        f = m.group(1).split("|")
+        if len(f) >= 6 and f[0].isdigit():
+            try:
+                bars.append({"d": f[0], "o": float(f[1]), "h": float(f[2]), "l": float(f[3]),
+                             "c": float(f[4]), "v": float(f[5])})
+            except ValueError:
+                pass
+    return bars
+
+
+def parse_integration(d):
+    info, raw_text, flows = {}, {}, []
+    for it in d.get("totalInfos") or []:
+        if not isinstance(it, dict):
+            continue
+        code, key, val = str(it.get("code") or ""), str(it.get("key") or ""), it.get("value")
+        for k, (codes, keys) in INFO_KEYS.items():
+            if k not in info and (code in codes or key in keys):
+                raw_text[k] = val
+                info[k] = num(str(val).replace("배", "").replace("원", "")) if k != "mcap" else None
+    info["text"] = raw_text
+    for it in (d.get("dealTrendInfos") or [])[:10]:
+        if isinstance(it, dict):
+            flows.append({"date": it.get("bizdate"), "foreign": num(it.get("foreignerPureBuyQuant")),
+                          "inst": num(it.get("organPureBuyQuant")), "indiv": num(it.get("individualPureBuyQuant")),
+                          "foreignRate": it.get("foreignerHoldRatio")})
+    return info, flows
+
+
+FRGN = "https://finance.naver.com/item/frgn.naver?code={code}&page={page}"
+
+
+def parse_frgn(html):
+    """외국인·기관 순매매 표 (finance.naver.com 종목 > 외국인·기관). 행: 날짜, 종가, 전일비, 등락률, 거래량,
+    기관 순매매, 외국인 순매매, 외국인 보유주수, 보유율  [추정: 페이지 구조 변동 가능]"""
+    import re
+    rows = []
+    for tr in re.split(r"<tr", html):
+        m = re.search(r"(\d{4}\.\d{2}\.\d{2})", tr)
+        if not m:
+            continue
+        cells = [re.sub(r"<[^>]+>|&nbsp;|\s+", "", c) for c in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)]
+        cells = [c for c in cells if c != ""]
+        if len(cells) < 9:
+            continue
+        rate = num(cells[-1])
+        if rate is None or rate > 100:
+            continue
+        rows.append({"date": m.group(1).replace(".", ""), "close": num(cells[1]), "volume": num(cells[-5]),
+                     "inst": num(cells[-4]), "foreign": num(cells[-3]), "holdRate": rate})
+    return rows
+
+
+def fetch_detail(code):
+    out = {"ok": True, "code": code, "bars": [], "info": {}, "flows": [], "errors": []}
+    try:
+        out["bars"] = parse_bars(http_get(FCHART.format(code=code, count=260), as_json=False, cache_sec=300))
+    except Exception as e:  # noqa
+        out["errors"].append(f"chart: {e}")
+    try:
+        out["info"], out["flows"] = parse_integration(http_get(INTEGRATION.format(code=code), cache_sec=60))
+    except Exception as e:  # noqa
+        out["errors"].append(f"info: {e}")
+    # 외국인·기관 일별 순매매 (최근 약 40거래일). 성공하면 flows 를 이 데이터로 교체
+    frgn = []
+    for page in (1, 2):
+        try:
+            frgn += parse_frgn(http_get(FRGN.format(code=code, page=page), as_json=False, cache_sec=120))
+        except Exception as e:  # noqa
+            out["errors"].append(f"frgn p{page}: {e}")
+            break
+    seen, uniq = set(), []
+    for r in frgn:
+        if r["date"] not in seen:
+            seen.add(r["date"]); uniq.append(r)
+    if uniq:
+        out["flows"] = uniq
+        out["flowSource"] = "frgn"
+    out["ok"] = bool(out["bars"]) or bool(out["info"])
+    return out
+
+
 def search(q):
     items = []
     try:
@@ -262,11 +364,25 @@ class Handler(SimpleHTTPRequestHandler):
             if u.path == "/api/search":
                 q = qs.get("q", [""])[0].strip()[:30]
                 return self._json({"ok": True, "items": search(q) if q else []})
+            if u.path == "/api/detail":
+                code = qs.get("code", [""])[0].strip()[:12]
+                if not (code.isalnum() and len(code) == 6):
+                    return self._json({"ok": False, "error": "bad code"}, 400)
+                return self._json(fetch_detail(code))
             if u.path == "/api/raw":
-                # 진단용: 네이버 원본 응답을 그대로 보여줌 (필드 확인용)
+                # 진단용: 네이버 원본 응답을 그대로 보여줌 (필드 확인용). kind=quote|info|chart
                 code = qs.get("code", ["005930"])[0].strip()[:12]
+                kind = qs.get("kind", ["quote"])[0]
                 if not code.isalnum():
                     return self._json({"ok": False, "error": "bad code"}, 400)
+                if kind == "info":
+                    return self._json({"ok": True, "url": INTEGRATION.format(code=code), "raw": http_get(INTEGRATION.format(code=code))})
+                if kind == "frgn":
+                    t = http_get(FRGN.format(code=code, page=1), as_json=False)
+                    return self._json({"ok": True, "parsed": parse_frgn(t)[:5], "raw_tail": t[-4000:]})
+                if kind == "chart":
+                    t = http_get(FCHART.format(code=code, count=5), as_json=False)
+                    return self._json({"ok": True, "url": FCHART.format(code=code, count=5), "raw": t[:3000]})
                 return self._json({"ok": True, "url": NEW_STOCK.format(code=code),
                                    "raw": http_get(NEW_STOCK.format(code=code))})
             if u.path == "/api/ping":
