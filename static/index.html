@@ -156,6 +156,7 @@ footer{color:var(--muted);font-size:11px;text-align:center;padding:10px 18px 30p
 .dt-stop.v-reset b{color:var(--text)}
 .dt-stop.v-hold{border-color:var(--ok);background:rgba(60,207,145,.08)} .dt-stop.v-hold b{color:var(--ok)}
 .r-hold{color:var(--ok)} .r-cut{color:#ff9b7a}
+.dt-plan{width:100%;border-collapse:collapse;font-size:13px}.dt-plan th,.dt-plan td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}.dt-plan th{font-size:11px;color:var(--muted);font-weight:600}
 .vp-wrap{margin-top:10px;background:var(--panel2);border-radius:10px;padding:10px 12px}
 .vp-head{font-size:11px;margin-bottom:6px}
 .vp-row{display:grid;grid-template-columns:76px minmax(0,1fr) 110px;gap:8px;align-items:center;font-size:11px;height:15px}
@@ -1294,22 +1295,64 @@ const Detail = {
     if(A.rsi!=null&&A.rsi<=30) add(-1,`RSI ${A.rsi.toFixed(0)} 과매도: 급락 직후 투매보다 반등 때 정리하는 편이 유리할 수 있습니다`);
     // 6) 손실 크기와 설정 손절가
     if(A.pnl!=null){
-      if(A.pnl<=-15) add(2,`손실 ${A.pnl.toFixed(1)}%: 회복에 +${(100/(100+A.pnl)*100-100).toFixed(0)}% 상승이 필요한 구간입니다`);
+      if(A.pnl<=-15) add(1,`손실 ${A.pnl.toFixed(1)}%: 회복에 +${(100/(100+A.pnl)*100-100).toFixed(0)}% 상승 필요 (이미 난 손실은 매몰비용이라 가중치를 낮춰 반영)`);
       else if(A.pnl<=-8) add(1,`손실 ${A.pnl.toFixed(1)}%: 오닐의 7~8% 손절 원칙을 넘었습니다`);
       else if(A.pnl>=0) add(-1,`수익 구간(${A.pnl.toFixed(1)}%): 손절보다 이익 보전 손절선 관리가 맞습니다`);
     }
     if(h.stop&&px<=h.stop) add(2,`설정하신 손절가 ${W(h.stop)}원을 이탈했습니다`);
 
+    // 7) 손익비(R:R) — 가까운 지지 손절 vs 가까운 저항 목표 (Van Tharp R-multiple, Elder 1993의 2:1 이상 원칙)
+    const env=R.reduce((s,x)=>s+x.s,0);              // 손익비를 뺀 '환경' 점수
+    const binAt=v=>pf.rows.find(r=>v>=r.lo&&v<r.hi)||null;
+    const nSup=sup.find(s=>px-s.lo<=3*atr);          // 3 ATR 안 가장 가까운 지지
+    let rr=null;
+    if(nSup){
+      const bin=binAt(nSup.p), conf = (bin&&bin.hvn)||nSup.w>=0.6 ? "높음" : ((bin&&bin.r>=0.4)||/저점|POC/.test(nSup.kind)) ? "보통" : "낮음";
+      const nStop=dn(Math.min(nSup.lo-0.5*atr, px-0.5*atr));
+      // 위쪽 목표 후보: 저항 + 손익분기(본전은 대기 매물이 몰리는 자리)
+      const cand=res.slice(); if(h.avg&&A.be>px&&!cand.some(r=>Math.abs(r.p-A.be)<atr*0.5)) cand.push({p:A.be,lo:A.be,hi:A.be,kind:"손익분기(본전)",w:0.5});
+      cand.sort((a,b)=>a.lo-b.lo);
+      const tg=[]; cand.forEach(r=>{ const t=dn(r.lo-0.25*atr); if(t-px>=1*atr && (!tg.length||t-tg[tg.length-1].t>=1*atr) && tg.length<3) tg.push({t, lvl:r}); });
+      if(tg.length){
+        const T1=tg[0].t, ratio=(T1-px)/Math.max(px-nStop,tk(px));
+        const between=pf.rows.filter(r=>r.mid>px&&r.mid<T1).reduce((a,r)=>a+r.v,0)/pf.total;
+        let sc = ratio>=3?-2 : ratio>=2?-1 : ratio>=1.5?0 : ratio>=1?1 : 2;
+        if(conf==="낮음") sc=Math.round(sc/2);
+        rr={sup:nSup, conf, stop:nStop, T:tg, T1, ratio, between, sc};
+        add(sc, `손익비 ${ratio.toFixed(1)}:1 — 손절 ${W(nStop)}원(${Fmt.pct((nStop/px-1)*100)}, ${nSup.kind} 아래) 대비 1차 목표 ${W(T1)}원(${Fmt.pct((T1/px-1)*100)}, ${tg[0].lvl.kind} 앞), 지지 신뢰도 ${conf}${conf==="낮음"?" (영향 절반 반영)":""}`);
+      } else rr={sup:nSup, conf, stop:nStop, T:[], T1:null, ratio:null, between:null, sc:0};
+    }
     const score=R.reduce((s,x)=>s+x.s,0);
-    const verdict = score>=5?{t:"손절 고려",c:"v-cut",d:"여러 근거가 하락 지속 쪽입니다. 원칙대로 정리하거나 최소한 비중을 크게 줄이는 것을 검토할 구간입니다."}
-                  : score>=3?{t:"비중 축소 고려",c:"v-reduce",d:"약세 근거가 우세합니다. 반등 시 위쪽 저항 근처에서 일부 정리하고, 아래 손절선은 반드시 지키는 전략이 무난합니다."}
+    let verdict = score>=5?{t:"손절 고려",c:"v-cut",d:"여러 근거가 하락 지속 쪽이고 손익비도 보유를 정당화하지 못합니다. 원칙대로 정리하거나 비중을 크게 줄이는 것을 검토할 구간입니다."}
+                  : score>=3?{t:"비중 축소 고려",c:"v-reduce",d:"약세 근거가 우세합니다. 반등 시 1차 매도가 근처에서 일부 정리하고, 아래 손절선은 반드시 지키는 전략이 무난합니다."}
                   : score>=1?{t:"보유 · 손절선 재설정",c:"v-reset",d:"판단이 엇갈립니다. 아래 권장 손절선을 정해 두고 이탈 시 기계적으로 대응하세요."}
                   : {t:"보유 유지",c:"v-hold",d:"지지와 추세가 유효합니다. 손절보다 보유가 근거에 맞으며, 권장 손절선만 걸어 두세요."};
-    // 권장 손절선: 가장 가까운 강한 지지 하단 − ATR 0.5배 (Chandelier 식 여유), 없으면 현재가 − ATR 2배
+    // 손익비 우선 규칙: 2.5:1 이상이고 지지 신뢰도가 낮지 않으면 '지금 손절'보다 '짧은 손절 걸고 저항까지 보유'가 기대값상 유리
+    if(rr&&rr.ratio>=2.5&&rr.conf!=="낮음"){
+      if(env>=5) verdict={t:"조건부 보유 (짧은 손절)",c:"v-reduce",d:`추세·수급은 약하지만 손익비 ${rr.ratio.toFixed(1)}:1이 유리합니다. ${W(rr.stop)}원 이탈 시 즉시 정리하고, 반등하면 아래 분할 매도가에서 줄이세요. 지금 투매하는 것보다 기대값이 낫습니다.`};
+      else if(env>=1) verdict={t:"보유 · 손절선 재설정",c:"v-reset",d:`손익비 ${rr.ratio.toFixed(1)}:1로 보유 쪽이 유리합니다. 가까운 지지 아래 ${W(rr.stop)}원을 손절선으로 두고 분할 매도가를 따르세요.`};
+      else verdict={t:"보유 유지",c:"v-hold",d:`지지·추세·손익비(${rr.ratio.toFixed(1)}:1) 모두 보유 쪽입니다. 손절선만 걸어 두고 분할 매도가를 따르세요.`};
+    }
+    // 권장 손절선: 손익비 계산의 근접 손절(지지 하단 − 0.5 ATR) 우선, 없으면 강한 지지/ATR 2배
     const base = strongSup && (px-strongSup.lo)<=3*atr ? strongSup.lo-0.5*atr : px-2*atr;
-    const stop=dn(Math.min(base, px-0.5*atr));
-    const exitT = nearRes ? up(nearRes.lo) : null;   // 반등 시 정리 목표 = 가장 가까운 저항 하단
-    return {pf, sup:sup.slice(0,4), res:res.slice(0,4), above, aboveAvg, R, score, verdict, stop, exitT,
+    const wide=dn(Math.min(base, px-0.5*atr)), stop=rr?rr.stop:wide, wideStop=dn(px-2*atr);
+    const exitT = rr&&rr.T1 ? rr.T1 : nearRes ? up(nearRes.lo) : null;
+    // 분할 매도 가이드: 저항(매물대)마다 비중 배분, 체결 후 손절선 상향(역할 전환: 돌파된 저항=새 지지)
+    let plan=null;
+    if(rr&&rr.T.length){
+      const n=rr.T.length, weak=env>=3, strong=env<=0;
+      const w = n===1?[50] : n===2?(weak?[60,40]:[50,50]) : weak?[50,30,20]:strong?[30,30,40]:[40,30,30];
+      const be=h.avg?A.be:null;
+      plan=rr.T.map((x,i)=>{
+        const after = i===0 ? dn(Math.max(px, be&&be<x.t-0.5*atr?be:0))            // 1차 후: 판단 시점 가격(또는 본전)으로 → 남은 물량 무손실화
+                    : dn(rr.T[i-1].t-0.5*atr);                                        // 2차 이후: 직전 매도가 − 0.5 ATR
+        return {n:i+1, price:x.t, pct:w[i], lvl:x.lvl, chg:(x.t/px-1)*100, pnl:h.avg?(x.t/h.avg-1)*100:null, after,
+          qty:h.qty?Math.max(1,Math.round(h.qty*w[i]/100)):null};
+      });
+      if(n===1) plan.rest=`나머지 50%는 ${W(plan[0].after)}원 손절선을 두고 최고가 − ATR 3배(약 ${W(dn(3*atr))}원 폭) 추적 손절로 보유`;
+      else plan.rest=`마지막 매도 뒤에도 남기면 최고가 − ATR 3배 추적 손절(Chandelier Exit)로 관리`;
+    }
+    return {pf, sup:sup.slice(0,4), res:res.slice(0,4), above, aboveAvg, R, score, env, verdict, stop, wideStop, exitT, rr, plan, atr,
       stopLoss: h.avg?(stop/h.avg-1)*100:null, risk: h.qty?(px-stop)*h.qty:null};
   },
   stopHtml(h,A){
@@ -1324,21 +1367,36 @@ const Detail = {
     <div class="dt-stop ${S2.verdict.c}"><div><div class="k">전문가식 판단</div><b>${S2.verdict.t}</b><span class="num">점수 ${S2.score>0?"+":""}${S2.score}</span></div>
       <p>${S2.verdict.d}</p></div>
     <div class="dt-grid" style="margin-top:8px">
-      <div class="dt-card"><div class="k">권장 손절선</div><div class="v num r-cut">${W(S2.stop)}원</div><div class="s">현재가 대비 ${P((S2.stop/px-1)*100)}${S2.stopLoss!=null?` · 평균가 대비 ${P(S2.stopLoss)}`:""}${S2.risk!=null?` · 최대 추가 손실 약 ${W(S2.risk)}원`:""}</div>
+      <div class="dt-card"><div class="k">권장 손절선 ${S2.rr?"(가까운 지지 아래)":""}</div><div class="v num r-cut">${W(S2.stop)}원</div><div class="s">현재가 대비 ${P((S2.stop/px-1)*100)}${S2.stopLoss!=null?` · 평균가 대비 ${P(S2.stopLoss)}`:""}${S2.risk!=null?` · 최대 추가 손실 약 ${W(S2.risk)}원`:""}${S2.rr?`<br>넓은 손절(ATR 2배) ${W(S2.wideStop)}원 (${P((S2.wideStop/px-1)*100)})`:""}</div>
         <button class="btn sm" id="dtApplyStop2" style="margin-top:6px">이 가격을 손절가로 설정</button></div>
-      <div class="dt-card"><div class="k">반등 시 정리 목표 (가까운 저항)</div><div class="v num">${S2.exitT?W(S2.exitT)+"원":"-"}</div><div class="s">${S2.exitT?`현재가 대비 ${P((S2.exitT/px-1)*100)}`:"위쪽 저항 없음"}</div></div>
+      <div class="dt-card"><div class="k">손익비 (가까운 지지 손절 : 저항 목표)</div>${S2.rr&&S2.rr.ratio!=null?`<div class="v num ${S2.rr.ratio>=2?"r-hold":S2.rr.ratio<1.5?"r-cut":""}">${S2.rr.ratio.toFixed(1)} : 1</div>
+        <div class="s">손절 ${W(S2.rr.stop)} (${P((S2.rr.stop/px-1)*100)}) ↔ 목표 ${W(S2.rr.T1)} (${P((S2.rr.T1/px-1)*100)})<br>지지 ${W(S2.rr.sup.p)}원 ${esc(S2.rr.sup.kind)} · 신뢰도 ${S2.rr.conf}<br>목표까지 사이 매물 ${Math.round(S2.rr.between*100)}% · 기준 ≥2:1 보유 유리, &lt;1.5:1 불리</div>`
+        :`<div class="v num">-</div><div class="s">${S2.rr?"위쪽 목표(ATR 1배 이상)가 없습니다":"ATR 3배 안에 가까운 지지가 없어 손익비를 계산하지 않았습니다"}</div>`}</div>
       <div class="dt-card"><div class="k">아래 지지 후보</div>${lv(S2.sup,"r-hold")}</div>
       <div class="dt-card"><div class="k">위 저항 후보</div>${lv(S2.res,"r-cut")}</div>
     </div>
+    ${S2.plan?`<h4 style="margin-top:12px">분할 매도 가이드 <small class="muted">(저항·매물대 기준, 환경 점수 ${S2.env>0?"+":""}${S2.env} → ${S2.env>=3?"앞쪽에 많이":S2.env<=0?"뒤쪽에 많이":"고르게"} 배분)</small></h4>
+    <table class="dt-plan"><thead><tr><th>단계</th><th>매도가</th><th>비중</th><th>근거</th><th>체결 후 손절선</th></tr></thead><tbody>
+    ${S2.plan.map(x=>`<tr><td><b>${x.n}차</b></td><td class="num">${W(x.price)}원<br><small class="muted">현재가 ${P(x.chg)}${x.pnl!=null?` · 손익 ${P(x.pnl)}`:""}</small></td>
+      <td class="num">${x.pct}%${x.qty?`<br><small class="muted">약 ${x.qty.toLocaleString()}주</small>`:""}</td>
+      <td>${esc(x.lvl.kind)} ${W(x.lvl.lo)}원 바로 아래<br><small class="muted">저항 직전 호가에 걸어 체결 확률↑</small></td>
+      <td class="num r-cut">${W(x.after)}원<br><small class="muted">${x.n===1?(h.avg&&A.be<x.price-0.5*S2.atr&&A.be>px?"본전(손익분기)으로 상향":"지금 가격으로 상향 → 남은 물량 무손실"):`${x.n-1}차 매도가 − ATR 0.5배 (돌파 저항=새 지지)`}</small></td></tr>`).join("")}
+    </tbody></table>
+    <div class="muted" style="font-size:12px;margin-top:4px">· ${esc(S2.plan.rest)} · 손절선 ${W(S2.stop)}원 이탈 시 남은 물량 전부 정리.</div>`:""}
     <div class="vp-wrap"><div class="vp-head muted">매물대 · 최근 ${pf.days}거래일 가격대별 거래량 (빨강=현재가 아래 지지 매물, 파랑=위쪽 저항 매물, 음영=가치영역 70%)</div>${rows}
       <div class="muted" style="font-size:11px;margin-top:4px">POC ${W(pf.poc.mid)}원 · 가치영역 ${W(pf.val)}~${W(pf.vah)}원 · 현재가 위 매물 ${Math.round(S2.above*100)}%${S2.aboveAvg!=null?(h.avg>pf.rows[pf.rows.length-1].hi?` · 내 평균가 ${W(h.avg)}원은 이 기간 거래 범위보다 위 (본전까지 매물 전부 통과 필요)`:h.avg<pf.rows[0].lo?` · 내 평균가 ${W(h.avg)}원은 거래 범위보다 아래`:` · 내 평균가 위 매물 ${Math.round(S2.aboveAvg*100)}%`):""}</div></div>
     <ul class="dt-sigs" style="margin-top:8px">${S2.R.map(x=>`<li class="${x.s>0?"r-cut":x.s<0?"r-hold":""}">${x.s>0?"⚠ +"+x.s:x.s<0?"✓ "+x.s:"• 0"} ${esc(x.t)}</li>`).join("")}</ul>
-    <p class="muted" style="font-size:11px">점수: +는 손절 쪽, −는 보유 쪽 근거. 5 이상 손절 고려 · 3~4 비중 축소 · 1~2 손절선 재설정 · 0 이하 보유 유지. 매물대는 일봉 거래량을 저가~고가에 고르게 나눈 근사치입니다.
-      근거: 오닐 7~8% 손절 원칙(How to Make Money in Stocks), 매물대·가치영역(Steidlmayer, Market Profile), ATR 손절(Wilder 1978, LeBeau Chandelier Exit), 처분효과(Shefrin & Statman 1985). 투자 권유가 아닙니다.</p>`;
+    <p class="muted" style="font-size:11px">점수: +는 손절 쪽, −는 보유 쪽 근거. 5 이상 손절 고려 · 3~4 비중 축소 · 1~2 손절선 재설정 · 0 이하 보유 유지. 단, 손익비 2.5:1 이상이고 지지 신뢰도가 낮지 않으면 '조건부 보유'로 바꿉니다. 매물대는 일봉 거래량을 저가~고가에 고르게 나눈 근사치입니다.
+      근거: 오닐 7~8% 손절 원칙(How to Make Money in Stocks), 매물대·가치영역(Steidlmayer, Market Profile), ATR 손절(Wilder 1978, LeBeau Chandelier Exit), 처분효과(Shefrin & Statman 1985), 손익비·R-multiple(Van K. Tharp, Trade Your Way to Financial Freedom 1998; Elder, Trading for a Living 1993), 저항→지지 역할 전환(Murphy, Technical Analysis of the Financial Markets 1999). 투자 권유가 아닙니다.</p>`;
   },
   stopSpeech(h,A){
     const S2=this.S2; if(!S2) return "";
-    return `${h.name} 손절 판단입니다. 결론은 ${S2.verdict.t}, 점수 ${S2.score}점입니다. ${S2.R.filter(x=>x.s!==0).slice(0,3).map(x=>x.t.split(":")[0]).join(". ")}. 권장 손절선은 ${Fmt.sayPrice(S2.stop)}${S2.exitT?`, 반등 시 정리 목표는 ${Fmt.sayPrice(S2.exitT)}`:""}입니다. 참고 정보이며 투자 권유가 아닙니다.`;
+    const rr=S2.rr, pl=S2.plan;
+    let t=`${h.name} 손절 판단입니다. 결론은 ${S2.verdict.t}, 점수 ${S2.score}점입니다. `;
+    if(rr&&rr.ratio!=null) t+=`손익비는 ${sayDecimals(rr.ratio.toFixed(1))} 대 1, 손절 ${Fmt.sayPrice(rr.stop)} 대비 목표 ${Fmt.sayPrice(rr.T1)}입니다. `;
+    t+=`${S2.R.filter(x=>x.s!==0&&!/^손익비/.test(x.t)).slice(0,2).map(x=>x.t.split(":")[0]).join(". ")}. 권장 손절선은 ${Fmt.sayPrice(S2.stop)}입니다. `;
+    if(pl) t+=pl.map(x=>`${x.n}차 매도 ${Fmt.sayPrice(x.price)}에 ${x.pct}퍼센트`).join(", ")+`. 1차 체결 뒤에는 손절선을 ${Fmt.sayPrice(pl[0].after)}으로 올리세요. `;
+    return t+"참고 정보이며 투자 권유가 아닙니다.";
   },
   guide(h,A){
     const g=[];
