@@ -149,6 +149,19 @@ footer{color:var(--muted);font-size:11px;text-align:center;padding:10px 18px 30p
 .dt-flow .bars i{max-height:50%}
 .dt-tbl{margin-top:10px;font-size:12px} .dt-tbl th,.dt-tbl td{padding:5px 8px}
 .dt-sigs{margin:0;padding-left:4px;list-style:none;font-size:13px;line-height:1.8}
+.dt-stop{display:flex;gap:16px;align-items:center;padding:12px 16px;border-radius:12px;background:var(--panel2);border:1px solid var(--line)}
+.dt-stop .k{font-size:11px;color:var(--muted)} .dt-stop b{display:block;font-size:20px;white-space:nowrap} .dt-stop p{margin:0;font-size:13px;line-height:1.5}
+.dt-stop.v-cut{border-color:#ff7a59;background:rgba(255,122,89,.1)} .dt-stop.v-cut b{color:#ff7a59}
+.dt-stop.v-reduce{border-color:var(--accent);background:rgba(245,196,81,.08)} .dt-stop.v-reduce b{color:var(--accent)}
+.dt-stop.v-reset b{color:var(--text)}
+.dt-stop.v-hold{border-color:var(--ok);background:rgba(60,207,145,.08)} .dt-stop.v-hold b{color:var(--ok)}
+.r-hold{color:var(--ok)} .r-cut{color:#ff9b7a}
+.vp-wrap{margin-top:10px;background:var(--panel2);border-radius:10px;padding:10px 12px}
+.vp-head{font-size:11px;margin-bottom:6px}
+.vp-row{display:grid;grid-template-columns:76px minmax(0,1fr) 110px;gap:8px;align-items:center;font-size:11px;height:15px}
+.vp-row .vp-bar{height:10px;position:relative} .vp-row .vp-bar i{position:absolute;left:0;top:0;bottom:0;border-radius:2px}
+.vp-row.va{background:rgba(255,255,255,.04)} .vp-row.cur{outline:1px solid var(--text);border-radius:3px}
+.vp-row .vp-tag{color:var(--accent);white-space:nowrap;overflow:hidden}
 </style>
 </head>
 <body>
@@ -1148,6 +1161,8 @@ const Detail = {
       ${card("계좌 비중",UI.portfolio.eval&&h.qty?(A.px*h.qty/UI.portfolio.eval*100).toFixed(1)+"%":"-","한 종목 20~25% 이하가 일반적 분산 기준")}
     </div>`:""}
 
+    ${this.stopHtml(h,A)}
+
     <h4>가격 흐름 (최근 120거래일 · 20일선 <span style="color:#f5c451">━</span> 60일선 <span style="color:#c77dff">━</span>${h.avg?' · 평균가 <span style="color:#3ccf91">┅</span>':""})</h4>
     <div class="fig" id="dtChart" style="min-height:260px"><svg></svg></div>
 
@@ -1216,7 +1231,114 @@ const Detail = {
     $("#dtSay").onclick=()=>{ if(!Announcer.enabled) setVoice(true); Announcer.say(this.speech(h,A),{dir:Math.sign(q?.changeRate||0),prio:2}); };
     const ap=(k,v)=>{ h[k]=v; Store.save(); UI.render(); this.render(); };
     if($("#dtApplyStop")) $("#dtApplyStop").onclick=()=>ap("stop",A.stop);
+    if($("#dtApplyStop2")) $("#dtApplyStop2").onclick=()=>ap("stop",this.S2.stop);
+    $("#dtSayStop").onclick=()=>{ if(!Announcer.enabled) setVoice(true); Announcer.say(this.stopSpeech(h,A),{dir:-1,prio:2}); };
     if($("#dtApplyTgt")) $("#dtApplyTgt").onclick=()=>ap("target",A.target);
+  },
+  /* ---------- 매물대(가격대별 거래량, Volume Profile) ----------
+     최근 days거래일 일봉의 거래량을 그날 저가~고가 구간에 고르게 나눠 bins개 가격대에 누적 (일봉 근사법).
+     POC: 거래가 가장 많이 쌓인 가격대 / 가치영역(VA): POC부터 넓혀 전체 거래량의 70%를 담는 구간
+     HVN: 평균의 1.2배 이상이면서 이웃보다 큰 매물대(강한 지지·저항 후보), LVN: 평균의 0.5배 이하(가격이 빨리 지나가는 구간)
+     근거: Steidlmayer & Koy (1986) Markets and Market Logic, CBOT Market Profile */
+  profile(bars, days=120, bins=24){
+    const b=bars.slice(-days), lo=Math.min(...b.map(x=>x.l)), hi=Math.max(...b.map(x=>x.h)), step=(hi-lo)/bins||1;
+    const vol=new Array(bins).fill(0);
+    for(const x of b){
+      if(x.h<=x.l){ vol[Math.min(bins-1,Math.floor((x.c-lo)/step))]+=x.v; continue; }
+      for(let k=0;k<bins;k++){ const a=lo+k*step, z=a+step, ov=Math.min(z,x.h)-Math.max(a,x.l); if(ov>0) vol[k]+=x.v*ov/(x.h-x.l); }
+    }
+    const total=vol.reduce((s,v)=>s+v,0)||1, mean=total/bins, poc=vol.indexOf(Math.max(...vol));
+    let vaL=poc, vaH=poc, acc=vol[poc];
+    while(acc<total*0.7 && (vaL>0||vaH<bins-1)){ const dn=vaL>0?vol[vaL-1]:-1, upv=vaH<bins-1?vol[vaH+1]:-1; if(upv>=dn){ vaH++; acc+=vol[vaH]; } else { vaL--; acc+=vol[vaL]; } }
+    const rows=vol.map((v,k)=>({k, lo:lo+k*step, hi:lo+(k+1)*step, mid:lo+(k+.5)*step, v, r:v/Math.max(...vol),
+      hvn: v>=mean*1.2 && (k===0||v>=vol[k-1]) && (k===bins-1||v>=vol[k+1]), lvn: v<=mean*0.5}));
+    return {rows, total, poc:rows[poc], val:rows[vaL].lo, vah:rows[vaH].hi, step, days:b.length};
+  },
+  /* ---------- 손절 판단 ----------
+     점수(+는 손절 쪽, −는 보유 쪽)를 매물대·추세·수급·손실 크기·거래량 패턴으로 합산.
+     근거: 오닐의 7~8% 손절 원칙(O'Neil, How to Make Money in Stocks, 2009), ATR 기반 손절(Wilder 1978; LeBeau 'Chandelier Exit'),
+           매물대 지지/저항(Steidlmayer 1986), 손실 종목을 오래 붙드는 처분효과(Shefrin & Statman 1985) */
+  stopCheck(h, A){
+    const pf=this.profile(A.b), px=A.px, atr=A.atr||px*0.03, R=[], add=(s,t)=>R.push({s,t});
+    const tk=v=>Strength.tick(v), dn=v=>Math.floor(v/tk(v))*tk(v), up=v=>Math.ceil(v/tk(v))*tk(v);
+    const W=Fmt.won;
+    // 지지·저항 후보
+    const sup=[], res=[];
+    pf.rows.filter(r=>r.hvn).forEach(r=>{ (r.hi<px?sup:r.lo>px?res:[]).push({p:r.mid, lo:r.lo, hi:r.hi, kind:`매물대(${Math.round(r.r*100)}%)`, w:r.r}); });
+    [["20일선",A.ma20],["60일선",A.ma60],["120일선",A.ma120],["20일 저점",A.lo20],["POC",pf.poc.mid]].forEach(([k,v])=>{ if(v&&v<px) sup.push({p:v,lo:v,hi:v,kind:k,w:k==="POC"?1:0.5}); });
+    [["20일선",A.ma20],["60일선",A.ma60],["20일 고점",A.hi20],["52주 고점",A.hi52],["POC",pf.poc.mid]].forEach(([k,v])=>{ if(v&&v>px) res.push({p:v,lo:v,hi:v,kind:k,w:k==="POC"?1:0.5}); });
+    const dd=arr=>arr.filter((x,i,a)=>a.findIndex(y=>Math.abs(y.p-x.p)<px*0.002)===i);
+    sup.sort((a,b)=>b.p-a.p); res.sort((a,b)=>a.p-b.p); sup.splice(0,sup.length,...dd(sup)); res.splice(0,res.length,...dd(res));
+    const strongSup=sup.find(s=>s.w>=0.6), nearRes=res[0];
+    const above=pf.rows.filter(r=>r.mid>px).reduce((s,r)=>s+r.v,0)/pf.total;
+    const aboveAvg=h.avg?pf.rows.filter(r=>r.mid>h.avg).reduce((s,r)=>s+r.v,0)/pf.total:null;
+
+    // 1) 매물대 위치
+    if(px<pf.val) add(2, `가치영역 하단(${W(pf.val)}원) 아래: 최근 ${pf.days}일 거래의 70%가 쌓인 구간을 이탈해 매물대 지지가 약해졌습니다`);
+    else if(px>=pf.poc.mid) add(-1, `최대 매물대 POC(${W(pf.poc.mid)}원) 위: 다수 보유자가 수익권이라 매도 압력이 상대적으로 적습니다`);
+    else add(0, `가치영역 안(POC ${W(pf.poc.mid)}원 아래): 매물대 안에서 공방 중입니다`);
+    if(strongSup && (px-strongSup.p)<=1.5*atr) add(-2, `바로 아래 강한 지지 ${W(strongSup.lo)}~${W(strongSup.hi)}원(${strongSup.kind})이 ATR 1.5배 안에 있습니다`);
+    else if(!strongSup || (px-strongSup.p)>3*atr) add(1, `아래 ATR 3배 안에 뚜렷한 매물대 지지가 없습니다 (하락 시 빈 구간을 빠르게 지날 수 있음)`);
+    if(above>=0.6) add(1, `현재가 위에 매물 ${Math.round(above*100)}%: 반등할 때마다 본전 매도 물량이 나올 수 있습니다`);
+    else if(above<=0.25) add(-1, `현재가 위 매물 ${Math.round(above*100)}%로 적어 상승 시 저항이 가볍습니다`);
+    // 2) 추세
+    if(A.ma20&&A.ma60){ if(px<A.ma20&&A.ma20<A.ma60) add(2,"역배열(현재가 < 20일선 < 60일선) 하락 추세입니다"); else if(px>A.ma20&&A.ma20>A.ma60) add(-2,"정배열 상승 추세가 유지되고 있습니다"); else if(px<A.ma60) add(1,"60일선 아래에 있습니다"); }
+    // 3) 수급
+    if(A.fS.n>=3&&A.fS.s<0&&A.iS.n>=3&&A.iS.s<0) add(2,`외국인 ${A.fS.n}일·기관 ${A.iS.n}일 동반 연속 순매도 중입니다`);
+    else { if(A.fS.n>=3) add(A.fS.s<0?1:-1,`외국인 ${A.fS.n}일 연속 순${A.fS.s<0?"매도":"매수"}`); if(A.iS.n>=3) add(A.iS.s<0?1:-1,`기관 ${A.iS.n}일 연속 순${A.iS.s<0?"매도":"매수"}`); }
+    // 4) 거래량 패턴 (최근 10일 하락일 vs 상승일 평균 거래량)
+    const t10=A.b.slice(-11), dv=[], uv=[]; t10.forEach((x,i)=>{ if(i) (x.c<t10[i-1].c?dv:uv).push(x.v); });
+    const avg=a=>a.length?a.reduce((s,v)=>s+v,0)/a.length:0;
+    if(dv.length&&uv.length){ const r=avg(dv)/(avg(uv)||1); if(r>=1.5) add(1,`최근 10일 하락일 거래량이 상승일의 ${r.toFixed(1)}배 (물량 정리 신호)`); else if(r<=0.67) add(-1,`최근 10일 상승일 거래량이 더 많습니다 (매수세 우위)`); }
+    // 5) 과매도 (타이밍)
+    if(A.rsi!=null&&A.rsi<=30) add(-1,`RSI ${A.rsi.toFixed(0)} 과매도: 급락 직후 투매보다 반등 때 정리하는 편이 유리할 수 있습니다`);
+    // 6) 손실 크기와 설정 손절가
+    if(A.pnl!=null){
+      if(A.pnl<=-15) add(2,`손실 ${A.pnl.toFixed(1)}%: 회복에 +${(100/(100+A.pnl)*100-100).toFixed(0)}% 상승이 필요한 구간입니다`);
+      else if(A.pnl<=-8) add(1,`손실 ${A.pnl.toFixed(1)}%: 오닐의 7~8% 손절 원칙을 넘었습니다`);
+      else if(A.pnl>=0) add(-1,`수익 구간(${A.pnl.toFixed(1)}%): 손절보다 이익 보전 손절선 관리가 맞습니다`);
+    }
+    if(h.stop&&px<=h.stop) add(2,`설정하신 손절가 ${W(h.stop)}원을 이탈했습니다`);
+
+    const score=R.reduce((s,x)=>s+x.s,0);
+    const verdict = score>=5?{t:"손절 고려",c:"v-cut",d:"여러 근거가 하락 지속 쪽입니다. 원칙대로 정리하거나 최소한 비중을 크게 줄이는 것을 검토할 구간입니다."}
+                  : score>=3?{t:"비중 축소 고려",c:"v-reduce",d:"약세 근거가 우세합니다. 반등 시 위쪽 저항 근처에서 일부 정리하고, 아래 손절선은 반드시 지키는 전략이 무난합니다."}
+                  : score>=1?{t:"보유 · 손절선 재설정",c:"v-reset",d:"판단이 엇갈립니다. 아래 권장 손절선을 정해 두고 이탈 시 기계적으로 대응하세요."}
+                  : {t:"보유 유지",c:"v-hold",d:"지지와 추세가 유효합니다. 손절보다 보유가 근거에 맞으며, 권장 손절선만 걸어 두세요."};
+    // 권장 손절선: 가장 가까운 강한 지지 하단 − ATR 0.5배 (Chandelier 식 여유), 없으면 현재가 − ATR 2배
+    const base = strongSup && (px-strongSup.lo)<=3*atr ? strongSup.lo-0.5*atr : px-2*atr;
+    const stop=dn(Math.min(base, px-0.5*atr));
+    const exitT = nearRes ? up(nearRes.lo) : null;   // 반등 시 정리 목표 = 가장 가까운 저항 하단
+    return {pf, sup:sup.slice(0,4), res:res.slice(0,4), above, aboveAvg, R, score, verdict, stop, exitT,
+      stopLoss: h.avg?(stop/h.avg-1)*100:null, risk: h.qty?(px-stop)*h.qty:null};
+  },
+  stopHtml(h,A){
+    const S2=this.S2=this.stopCheck(h,A), W=Fmt.won, P=Fmt.pct, px=A.px, pf=S2.pf;
+    const rows=pf.rows.slice().reverse().map(r=>{
+      const cur=px>=r.lo&&px<r.hi, me=h.avg&&h.avg>=r.lo&&h.avg<r.hi, inVA=r.lo>=pf.val-1e-9&&r.hi<=pf.vah+1e-9;
+      const col=r.mid>px?"var(--down)":"var(--up)";
+      return `<div class="vp-row${cur?" cur":""}${inVA?" va":""}"><span class="num">${W(r.mid)}</span><div class="vp-bar"><i style="width:${(r.r*100).toFixed(1)}%;background:${col};opacity:${r.k===pf.poc.k?1:r.hvn?.8:.45}"></i></div>
+        <span class="vp-tag">${r.k===pf.poc.k?"POC ":""}${cur?"◀ 현재가 ":""}${me?"◆ 내 평균가":""}</span></div>`; }).join("");
+    const lv=(arr,cls)=>arr.map(s=>`<div class="num ${cls}">${W(s.p)}원 <small class="muted">${s.kind} · ${P((s.p/px-1)*100)}</small></div>`).join("")||'<div class="muted">-</div>';
+    return `<h4>손절 판단 <small class="muted">(매물대 · 추세 · 수급 · 손실 크기 종합, 참고용)</small> <button class="btn sm" id="dtSayStop">🗣 듣기</button></h4>
+    <div class="dt-stop ${S2.verdict.c}"><div><div class="k">전문가식 판단</div><b>${S2.verdict.t}</b><span class="num">점수 ${S2.score>0?"+":""}${S2.score}</span></div>
+      <p>${S2.verdict.d}</p></div>
+    <div class="dt-grid" style="margin-top:8px">
+      <div class="dt-card"><div class="k">권장 손절선</div><div class="v num r-cut">${W(S2.stop)}원</div><div class="s">현재가 대비 ${P((S2.stop/px-1)*100)}${S2.stopLoss!=null?` · 평균가 대비 ${P(S2.stopLoss)}`:""}${S2.risk!=null?` · 최대 추가 손실 약 ${W(S2.risk)}원`:""}</div>
+        <button class="btn sm" id="dtApplyStop2" style="margin-top:6px">이 가격을 손절가로 설정</button></div>
+      <div class="dt-card"><div class="k">반등 시 정리 목표 (가까운 저항)</div><div class="v num">${S2.exitT?W(S2.exitT)+"원":"-"}</div><div class="s">${S2.exitT?`현재가 대비 ${P((S2.exitT/px-1)*100)}`:"위쪽 저항 없음"}</div></div>
+      <div class="dt-card"><div class="k">아래 지지 후보</div>${lv(S2.sup,"r-hold")}</div>
+      <div class="dt-card"><div class="k">위 저항 후보</div>${lv(S2.res,"r-cut")}</div>
+    </div>
+    <div class="vp-wrap"><div class="vp-head muted">매물대 · 최근 ${pf.days}거래일 가격대별 거래량 (빨강=현재가 아래 지지 매물, 파랑=위쪽 저항 매물, 음영=가치영역 70%)</div>${rows}
+      <div class="muted" style="font-size:11px;margin-top:4px">POC ${W(pf.poc.mid)}원 · 가치영역 ${W(pf.val)}~${W(pf.vah)}원 · 현재가 위 매물 ${Math.round(S2.above*100)}%${S2.aboveAvg!=null?(h.avg>pf.rows[pf.rows.length-1].hi?` · 내 평균가 ${W(h.avg)}원은 이 기간 거래 범위보다 위 (본전까지 매물 전부 통과 필요)`:h.avg<pf.rows[0].lo?` · 내 평균가 ${W(h.avg)}원은 거래 범위보다 아래`:` · 내 평균가 위 매물 ${Math.round(S2.aboveAvg*100)}%`):""}</div></div>
+    <ul class="dt-sigs" style="margin-top:8px">${S2.R.map(x=>`<li class="${x.s>0?"r-cut":x.s<0?"r-hold":""}">${x.s>0?"⚠ +"+x.s:x.s<0?"✓ "+x.s:"• 0"} ${esc(x.t)}</li>`).join("")}</ul>
+    <p class="muted" style="font-size:11px">점수: +는 손절 쪽, −는 보유 쪽 근거. 5 이상 손절 고려 · 3~4 비중 축소 · 1~2 손절선 재설정 · 0 이하 보유 유지. 매물대는 일봉 거래량을 저가~고가에 고르게 나눈 근사치입니다.
+      근거: 오닐 7~8% 손절 원칙(How to Make Money in Stocks), 매물대·가치영역(Steidlmayer, Market Profile), ATR 손절(Wilder 1978, LeBeau Chandelier Exit), 처분효과(Shefrin & Statman 1985). 투자 권유가 아닙니다.</p>`;
+  },
+  stopSpeech(h,A){
+    const S2=this.S2; if(!S2) return "";
+    return `${h.name} 손절 판단입니다. 결론은 ${S2.verdict.t}, 점수 ${S2.score}점입니다. ${S2.R.filter(x=>x.s!==0).slice(0,3).map(x=>x.t.split(":")[0]).join(". ")}. 권장 손절선은 ${Fmt.sayPrice(S2.stop)}${S2.exitT?`, 반등 시 정리 목표는 ${Fmt.sayPrice(S2.exitT)}`:""}입니다. 참고 정보이며 투자 권유가 아닙니다.`;
   },
   guide(h,A){
     const g=[];
