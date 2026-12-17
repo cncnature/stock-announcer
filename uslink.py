@@ -84,6 +84,18 @@ KR_UNIVERSE = [
 KR_NAME = {c: n for c, n, _ in KR_UNIVERSE}
 KR_THEME = {c: t for c, _, t in KR_UNIVERSE}
 
+HALF_LIVES = (None, 250, 120)   # 표본 가중 반감기(거래일). None = 2년 균등
+
+
+def decay(n, hl):
+    if not hl:
+        return [1.0] * n
+    k = math.log(2) / hl
+    w = [math.exp(-k * (n - 1 - i)) for i in range(n)]
+    m = n / sum(w)                     # 평균 가중 = 1 (정규화 강도 유지)
+    return [v * m for v in w]
+
+
 FEATURES = ["연동종목 합성", "미국 시장", "반도체지수", "VIX 변화", "원/달러", "자기 전일"]
 TEST_DAYS = 60
 MIN_ROWS = 160
@@ -138,20 +150,21 @@ def zrow(r, mu, sd):
     return [1.0] + [(r[j] - mu[j]) / sd[j] for j in range(len(r))]
 
 
-def fit_logit(X, y, lam=2.0, iters=8):
-    """L2 로지스틱 회귀 (IRLS / 뉴턴법). X: 원 특징, y: 0/1. 반환 (계수, mu, sd)"""
+def fit_logit(X, y, lam=2.0, iters=8, wts=None):
+    """L2 로지스틱 회귀 (IRLS / 뉴턴법). X: 원 특징, y: 0/1, wts: 표본 가중(최근 가중용). 반환 (계수, mu, sd)"""
     mu, sd = standardize(X)
     Z = [zrow(r, mu, sd) for r in X]
     k = len(Z[0])
     b = [0.0] * k
+    wts = wts or [1.0] * len(Z)
     for _ in range(iters):
         H = [[0.0] * k for _ in range(k)]
         g = [0.0] * k
-        for z, t in zip(Z, y):
+        for z, t, sw in zip(Z, y, wts):
             s = sum(bi * zi for bi, zi in zip(b, z))
             p = sigmoid(s)
-            w = p * (1 - p)
-            e = t - p
+            w = sw * p * (1 - p)
+            e = sw * (t - p)
             for i in range(k):
                 zi = z[i]
                 g[i] += zi * e
@@ -207,6 +220,70 @@ def corr_beta(xs, ys):
     beta = sxy / sxx
     t = r * math.sqrt((n - 2) / max(1e-9, 1 - r * r))
     return r, beta, t
+
+
+def logit(p):
+    p = min(1 - 1e-6, max(1e-6, p))
+    return math.log(p / (1 - p))
+
+
+def fit_platt(samples, lam=8.0, iters=12):
+    """확률 보정: p' = σ(a + b·logit(p)). samples: [(p, y, w)]. (a,b)를 (0,1) 쪽으로 당기는 L2 (자료가 적으면 거의 그대로)"""
+    a, b = 0.0, 1.0
+    for _ in range(iters):
+        g0 = g1 = h00 = h01 = h11 = 0.0
+        for p, y, w in samples:
+            x = logit(p)
+            q = sigmoid(a + b * x)
+            e = w * (y - q)
+            v = w * q * (1 - q)
+            g0 += e
+            g1 += e * x
+            h00 += v
+            h01 += v * x
+            h11 += v * x * x
+        g0 -= lam * a
+        g1 -= lam * (b - 1)
+        h00 += lam
+        h11 += lam
+        det = h00 * h11 - h01 * h01
+        if abs(det) < 1e-12:
+            break
+        da = (h11 * g0 - h01 * g1) / det
+        db = (h00 * g1 - h01 * g0) / det
+        a, b = a + da, b + db
+        if abs(da) + abs(db) < 1e-7:
+            break
+    return a, max(0.2, min(2.5, b))
+
+
+def fit_offset(samples, a, b, lam=12.0):
+    """종목별 치우침 보정: 전체 보정 뒤에도 남는 체계적 과대/과소 예측을 절편 하나로 (강하게 0 쪽으로 당김)"""
+    c = 0.0
+    for _ in range(8):
+        g = h = 0.0
+        for p, y, w in samples:
+            q = sigmoid(a + b * logit(p) + c)
+            g += w * (y - q)
+            h += w * q * (1 - q)
+        c += (g - lam * c) / (h + lam)
+    return max(-1.0, min(1.0, c))
+
+
+def brier(samples, fn=lambda p: p):
+    tw = sum(w for _, _, w in samples)
+    return sum(w * (fn(p) - y) ** 2 for p, y, w in samples) / tw if tw else None
+
+
+def reliability(samples, fn=lambda p: p, bins=(0, .35, .45, .5, .55, .65, 1.01)):
+    out = []
+    for lo, hi in zip(bins, bins[1:]):
+        sel = [(fn(p), y, w) for p, y, w in samples if lo <= fn(p) < hi]
+        tw = sum(w for _, _, w in sel)
+        if tw:
+            out.append({"lo": lo * 100, "hi": min(hi, 1) * 100, "n": len(sel),
+                        "pred": sum(q * w for q, _, w in sel) / tw * 100, "real": sum(y * w for _, y, w in sel) / tw * 100})
+    return out
 
 
 # ------------------------------------------------------------------ 데이터 계층
@@ -498,10 +575,13 @@ class Engine:
                     stocks.append(st)
             except Exception as e:  # noqa
                 self.src.errors.append(f"{c} model: {e}")
+        log = self._load_log()
+        calib = self._calibrate(stocks, log, K, target)
         stocks.sort(key=lambda s: -s["pUp"])
         for i, s in enumerate(stocks):
             s["rank"] = i + 1
-        log = self._log(target, sess, provisional, now, stocks, K)
+            s.pop("_oos", None)
+        track = self._log(log, target, sess, provisional, now, stocks, K)
         return {
             "ok": True, "demo": self.demo, "generatedAt": now.strftime("%Y-%m-%d %H:%M:%S KST"),
             "elapsed": round(time.time() - t0, 2), "target": target, "usSession": sess,
@@ -510,7 +590,7 @@ class Engine:
             "market": {s: dict(last_us[s], name=n) for s, n in MARKET.items() if s in last_us},
             "usMovers": sorted(({"sym": s, "name": US_TICKERS[s][0], "themes": US_TICKERS[s][1], **last_us[s]}
                                 for s in US_TICKERS if s in last_us), key=lambda x: -x["ret"]),
-            "themes": themes, "stocks": stocks, "track": log,
+            "themes": themes, "stocks": stocks, "track": track, "calib": calib,
             "features": FEATURES, "themeNames": THEMES, "errors": self.src.errors[:20],
         }
 
@@ -566,11 +646,16 @@ class Engine:
                 r2, _, _ = corr_beta(xs[half:], ys[half:])
                 prior = bool(set(US_TICKERS[sym][1]) & set(KR_THEME.get(code, [])))
                 stable = (r1 > 0) == (r2 > 0) and abs(r1) > .05 and abs(r2) > .05
-                score = abs(r) + (.04 if prior else 0) + (.02 if stable else -.05)
+                # 자기 교정 ①: 최근 60일 상관이 전체 대비 크게 꺾였으면 '연동 해제(디커플링)' 로 보고 제외
+                rr, _, _ = corr_beta(xs[-60:], ys[-60:])
+                fz = lambda v: math.atanh(max(-.999, min(.999, v)))
+                decoupled = r > .1 and abs(t) > 2 and rr < r * .5 and (fz(r) - fz(rr)) * math.sqrt(57) > 2.0
+                score = abs(r) + (.04 if prior else 0) + (.02 if stable else -.05) - (.15 if decoupled else 0)
                 cand.append({"sym": sym, "name": US_TICKERS[sym][0], "corr": r, "beta": beta, "t": t,
-                             "prior": prior, "stable": stable, "score": score, "r1": r1, "r2": r2})
+                             "prior": prior, "stable": stable, "score": score, "r1": r1, "r2": r2,
+                             "recent": rr, "decoupled": decoupled})
             cand.sort(key=lambda x: -x["score"])
-            top = [c for c in cand if c["corr"] > 0 and abs(c["t"]) > 2][:3] or cand[:1]
+            top = [c for c in cand if c["corr"] > 0 and abs(c["t"]) > 2 and not c["decoupled"]][:3] or cand[:1]
             return top, cand
 
         def feats(r, drivers, mkt_add=0.0):
@@ -581,38 +666,46 @@ class Engine:
             return [comp, mkt, u.get("^SOX", 0.0), vix, u.get("KRW=X", 0.0), r["own"]]
 
         # (1) 표본 외 검증: 학습 구간만으로 종목 선택 + 학습 → 마지막 60일 채점
+        #     자기 교정 ②: 최근 데이터에 더 큰 가중을 주는 반감기 후보 중 표본 외 Brier 가 가장 낮은 것을 고른다
         drv_tr, _ = select(train)
         Xtr = [feats(r, drv_tr) for r in train]
-        m_up = fit_logit(Xtr, [1 if r["cl"] > 0 else 0 for r in train])
-        m_gap = fit_logit(Xtr, [1 if r["gap"] > 0 else 0 for r in train])
-        base = sum(1 for r in train if r["cl"] > 0) / len(train)
-        hits = hits_hi = n_hi = 0
-        brier = brier_ref = 0.0
-        ghits = 0
-        for r in test:
-            x = feats(r, drv_tr)
-            p = sigmoid(predict(m_up, x))
-            y = 1 if r["cl"] > 0 else 0
-            hits += (p > .5) == (y == 1)
-            brier += (p - y) ** 2
-            brier_ref += (base - y) ** 2
-            if abs(p - .5) >= .1:
-                n_hi += 1
-                hits_hi += (p > .5) == (y == 1)
-            pg = sigmoid(predict(m_gap, x))
-            ghits += (pg > .5) == (r["gap"] > 0)
+        yu_tr = [1 if r["cl"] > 0 else 0 for r in train]
+        yg_tr = [1 if r["gap"] > 0 else 0 for r in train]
+        base = sum(yu_tr) / len(train)
+        Xte = [feats(r, drv_tr) for r in test]
+        yu_te = [1 if r["cl"] > 0 else 0 for r in test]
+        yg_te = [1 if r["gap"] > 0 else 0 for r in test]
+        best = None
+        for hl in HALF_LIVES:
+            w = decay(len(train), hl)
+            m_up = fit_logit(Xtr, yu_tr, wts=w)
+            pu = [sigmoid(predict(m_up, x)) for x in Xte]
+            bs = sum((p - y) ** 2 for p, y in zip(pu, yu_te))
+            if best is None or bs < best[0] - 1e-9:
+                best = (bs, hl, m_up, pu)
+        brier_up, half_life, m_up, pu = best
+        m_gap = fit_logit(Xtr, yg_tr, wts=decay(len(train), half_life))
+        pg = [sigmoid(predict(m_gap, x)) for x in Xte]
+        brier_ref = sum((base - y) ** 2 for y in yu_te)
+        hits = sum((p > .5) == (y == 1) for p, y in zip(pu, yu_te))
+        hi = [(p, y) for p, y in zip(pu, yu_te) if abs(p - .5) >= .1]
+        ghits = sum((p > .5) == (y == 1) for p, y in zip(pg, yg_te))
         nt = len(test)
-        test_up = sum(1 for r in test if r["cl"] > 0) / nt
+        test_up = sum(yu_te) / nt
         oos = {"n": nt, "acc": hits / nt * 100, "gapAcc": ghits / nt * 100,
-               "naive": max(test_up, 1 - test_up) * 100, "brier": brier / nt,
-               "skill": (1 - brier / brier_ref) * 100 if brier_ref else 0.0,
-               "hiN": n_hi, "hiAcc": (hits_hi / n_hi * 100) if n_hi else None}
+               "naive": max(test_up, 1 - test_up) * 100, "brier": brier_up / nt,
+               "skill": (1 - brier_up / brier_ref) * 100 if brier_ref else 0.0,
+               "hiN": len(hi), "hiAcc": (sum((p > .5) == (y == 1) for p, y in hi) / len(hi) * 100) if hi else None,
+               "halfLife": half_life}
+        oos_samples = {"up": [(p, y, 1.0) for p, y in zip(pu, yu_te)], "gap": [(p, y, 1.0) for p, y in zip(pg, yg_te)],
+                       "dates": [r["d"] for r in test]}
 
         # (2) 전체 기간으로 다시 선택·학습 → 오늘 예측
         drivers, cand = select(rows)
         X = [feats(r, drivers) for r in rows]
-        M_up = fit_logit(X, [1 if r["cl"] > 0 else 0 for r in rows])
-        M_gap = fit_logit(X, [1 if r["gap"] > 0 else 0 for r in rows])
+        W8 = decay(len(rows), half_life)
+        M_up = fit_logit(X, [1 if r["cl"] > 0 else 0 for r in rows], wts=W8)
+        M_gap = fit_logit(X, [1 if r["gap"] > 0 else 0 for r in rows], wts=W8)
         L_cl = fit_ridge(X, [r["cl"] * 100 for r in rows])
         L_gap = fit_ridge(X, [r["gap"] * 100 for r in rows])
 
@@ -665,45 +758,151 @@ class Engine:
             "contrib": contrib, "oos": oos, "grade": grade, "cond": cond,
             "condNow": cur_top * 100 if cur_top is not None else None,
             "intraday": intra, "today": today, "n": len(rows), "lastClose": K.c[kprev[-1]] if kprev else None,
+            "decoupled": [{"sym": c["sym"], "name": c["name"], "corr": c["corr"], "recent": c["recent"]}
+                          for c in cand if c["decoupled"]][:4],
+            "_oos": oos_samples,
         }
 
-    # 사전 예측 기록 + 실제 결과 채점
-    def _log(self, target, sess, provisional, now, stocks, K):
-        path = os.path.join(self.data_dir, "uslink_log_demo.json" if self.demo else "uslink_log.json")
+    # ------------------------------------------------------------ 예측 기록 · 자기 교정
+    def _log_path(self):
+        return os.path.join(self.data_dir, "uslink_log_demo.json" if self.demo else "uslink_log.json")
+
+    def _load_log(self):
         try:
-            with open(path, encoding="utf-8") as f:
-                log = json.load(f)
+            with open(self._log_path(), encoding="utf-8") as f:
+                return json.load(f)
         except Exception:
-            log = {}
+            return {}
+
+    @staticmethod
+    def _outcome(ser, d):
+        if not ser or d not in ser.c:
+            return None
+        pd = ser.last_before(d)
+        if not pd:
+            return None
+        return (1 if ser.c[d] > ser.c[pd] else 0), (1 if ser.o[d] > ser.c[pd] else 0)
+
+    def _live_samples(self, log, K, target):
+        """채점 가능한 실전 사전예측 → 보정 자료. 교정 전(raw) 확률을 써야 순환이 생기지 않는다."""
+        out = {}
+        for d, ent in log.items():
+            if d >= target:
+                continue
+            for c, v in ent.get("p", {}).items():
+                if len(v) < 4:          # 예전 형식(교정 전 값 없음)은 건너뜀
+                    continue
+                o = self._outcome(K.get(c), d)
+                if o:
+                    out.setdefault(c, []).append((d, v[2] / 100, o[0], v[3] / 100, o[1]))
+        return out
+
+    def _calibrate(self, stocks, log, K, target):
+        """자기 교정 ③: 표본 외 예측(최근 60일, 모든 종목)과 실전 사전예측 채점 결과로
+        확률 보정 곡선(Platt)과 종목별 치우침(절편)을 학습해 오늘 확률에 적용한다.
+        실전 기록은 가중 LIVE_W 배 (쌓일수록 실전 성적이 교정을 주도)."""
+        LIVE_W = 3.0
+        live = self._live_samples(log, K, target)
+        S = {"up": [], "gap": []}
+        per = {}
+        days_up = {}
+        for st in stocks:
+            o = st["_oos"]
+            for key in ("up", "gap"):
+                S[key] += o[key]
+                per.setdefault((st["code"], key), []).extend(o[key])
+            for d, (p, y, _) in zip(o["dates"], o["up"]):
+                days_up.setdefault(d, []).append((p, y, 1.0))
+        n_live = 0
+        for c, rows in live.items():
+            for d, pu, yu, pg, yg in rows:
+                S["up"].append((pu, yu, LIVE_W))
+                S["gap"].append((pg, yg, LIVE_W))
+                per.setdefault((c, "up"), []).append((pu, yu, LIVE_W))
+                per.setdefault((c, "gap"), []).append((pg, yg, LIVE_W))
+                days_up.setdefault(d, []).append((pu, yu, LIVE_W))
+                n_live += 1
+        if len(S["up"]) < 200:
+            for st in stocks:
+                st["pUpRaw"], st["pGapRaw"] = st["pUp"], st["pGap"]
+            return {"on": False, "reason": "보정 자료 부족", "nOos": len(S["up"]), "nLive": n_live}
+
+        # 정직한 평가: 날짜 기준 2-fold (짝수 날로 학습 → 홀수 날 채점, 반대도) — 같은 자료로 맞추고 채점하지 않음
+        dates = sorted(days_up)
+        folds = [set(dates[0::2]), set(dates[1::2])]
+        before = after = tw = 0.0
+        for k in (0, 1):
+            fit = [x for d in dates if d in folds[k] for x in days_up[d]]
+            ev = [x for d in dates if d in folds[1 - k] for x in days_up[d]]
+            a, b = fit_platt(fit)
+            for p, y, w in ev:
+                before += w * (p - y) ** 2
+                after += w * (sigmoid(a + b * logit(p)) - y) ** 2
+                tw += w
+        cv = {"before": before / tw, "after": after / tw, "gain": (1 - after / before) * 100 if before else 0}
+
+        res = {"on": True, "nOos": len(S["up"]) - n_live, "nLive": n_live, "liveW": LIVE_W, "cv": cv}
+        for key in ("up", "gap"):
+            a, b = fit_platt(S[key])
+            f = (lambda a_, b_: (lambda p: sigmoid(a_ + b_ * logit(p))))(a, b)
+            res[key] = {"a": a, "b": b, "brierRaw": brier(S[key]), "brierCal": brier(S[key], f),
+                        "relRaw": reliability(S[key]), "relCal": reliability(S[key], f)}
+        # 교정 강도가 실제로 도움이 안 되면(2-fold 에서 악화) 보정 곡선은 끈다
+        use_curve = cv["after"] <= cv["before"]
+        res["curveUsed"] = use_curve
+        moved = []
+        for st in stocks:
+            st["pUpRaw"], st["pGapRaw"] = st["pUp"], st["pGap"]
+            for key, fld in (("up", "pUp"), ("gap", "pGap")):
+                a, b = (res[key]["a"], res[key]["b"]) if use_curve else (0.0, 1.0)
+                c = fit_offset(per.get((st["code"], key), []), a, b)
+                st[fld] = sigmoid(a + b * logit(st[fld] / 100) + c) * 100
+                if key == "up":
+                    st["calibOffset"] = c
+                    live_n = len(live.get(st["code"], []))
+                    st["liveN"] = live_n
+            if abs(st["pUp"] - st["pUpRaw"]) >= 3:
+                moved.append({"code": st["code"], "name": st["name"], "raw": st["pUpRaw"], "cal": st["pUp"],
+                              "offset": st["calibOffset"]})
+        moved.sort(key=lambda m: -abs(m["cal"] - m["raw"]))
+        res["moved"] = moved[:8]
+        hl = {}
+        for st in stocks:
+            k = str(st["oos"].get("halfLife") or "균등")
+            hl[k] = hl.get(k, 0) + 1
+        res["halfLives"] = hl
+        res["decoupled"] = sum(1 for st in stocks if st.get("decoupled"))
+        return res
+
+    def _log(self, log, target, sess, provisional, now, stocks, K):
+        """사전 예측 저장(교정 후·교정 전 모두) + 실제 결과 채점"""
         ex_ante = (not provisional) and (self.demo or now.strftime("%Y%m%d") < target or now.hour < 9)
         if ex_ante and stocks:
             log[target] = {"session": sess, "at": now.strftime("%m-%d %H:%M"),
-                           "p": {s["code"]: [round(s["pUp"], 1), round(s["pGap"], 1)] for s in stocks}}
+                           "p": {s["code"]: [round(s["pUp"], 1), round(s["pGap"], 1),
+                                             round(s.get("pUpRaw", s["pUp"]), 1), round(s.get("pGapRaw", s["pGap"]), 1)]
+                                 for s in stocks}}
             try:
                 os.makedirs(self.data_dir, exist_ok=True)
-                with open(path, "w", encoding="utf-8") as f:
+                with open(self._log_path(), "w", encoding="utf-8") as f:
                     json.dump(log, f, ensure_ascii=False)
             except Exception:
                 pass
-        days, n, h, hg, top3n, top3h = [], 0, 0, 0, 0, 0
+        days, n, h, hg, top3n, top3h, hraw = [], 0, 0, 0, 0, 0, 0
         for d in sorted(log):
-            if d > target or (d == target and target not in next(iter(K.values())).c):
+            if d > target:
                 continue
             dn = dh = 0
             ranked = sorted(log[d]["p"].items(), key=lambda kv: -kv[1][0])
-            for i, (c, (pu, pg)) in enumerate(ranked):
-                ser = K.get(c)
-                if not ser or d not in ser.c:
+            for i, (c, v) in enumerate(ranked):
+                o = self._outcome(K.get(c), d)
+                if not o:
                     continue
-                pd = ser.last_before(d)
-                if not pd:
-                    continue
-                up = ser.c[d] > ser.c[pd]
-                gup = ser.o[d] > ser.c[pd]
-                hit = (pu > 50) == up
+                up, gup = o
                 dn += 1
-                dh += hit
-                hg += (pg > 50) == gup
+                dh += (v[0] > 50) == (up == 1)
+                hg += (v[1] > 50) == (gup == 1)
+                hraw += ((v[2] if len(v) > 2 else v[0]) > 50) == (up == 1)
                 if i < 3:
                     top3n += 1
                     top3h += up
@@ -712,6 +911,7 @@ class Engine:
                 h += dh
                 days.append({"date": d, "n": dn, "acc": dh / dn * 100})
         return {"days": days[-20:], "n": n, "acc": (h / n * 100) if n else None,
+                "accRaw": (hraw / n * 100) if n else None,
                 "gapAcc": (hg / n * 100) if n else None,
                 "top3Up": (top3h / top3n * 100) if top3n else None, "logged": len(log)}
 

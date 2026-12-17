@@ -270,7 +270,8 @@ function detail(d){
   const lbl=c=>c.lo<=-99?`${c.hi}% 미만`:c.hi>=99?`${c.lo}% 이상`:`${c.lo}~${c.hi}%`;
   const cond=s.cond.map(c=>`<tr class="${nowB===c?"now":""}"><td>${lbl(c)}${nowB===c?" ◀ 어젯밤":""}</td><td class="num">${c.n}</td><td class="num">${c.pGap.toFixed(0)}%</td><td class="num">${c.pUp.toFixed(0)}%</td><td class="num ${cls(c.avg)}">${f2(c.avg)}%</td></tr>`).join("");
   const o=s.oos, it=s.intraday;
-  const futNote=Math.abs(s.pUp-s.pUpNoFut)>=0.5?`선물 보정 ${f1(s.pUp-s.pUpNoFut)}%p 반영`:"선물 보정 영향 미미";
+  const fd=(s.pUpRaw??s.pUp)-s.pUpNoFut;
+  const futNote=Math.abs(fd)>=0.5?`선물 보정 ${f1(fd)}%p 반영`:"선물 보정 영향 미미";
   return `<div class="card" id="detailCard"><div class="ch"><h2>${esc(s.name)} <span class="muted num" style="font-weight:500">${s.code}</span></h2>
      <span class="sub">${s.n}거래일 학습 · 전일 종가 ${W(s.lastClose)}원</span><div class="spacer"></div>
      <a class="btn" target="_blank" rel="noopener" href="https://finance.naver.com/item/main.naver?code=${s.code}">네이버 증권 ↗</a></div>
@@ -279,14 +280,17 @@ function detail(d){
        <div style="display:flex;gap:12px;align-items:center">${gauge(s.pUp,92)}<div><div class="muted" style="font-size:12px">오늘 종가 상승 확률</div>
          <div class="num" style="font-size:12.5px;margin-top:3px">시가 갭↑ <b class="${s.pGap>=50?"up":"down"}">${s.pGap.toFixed(0)}%</b></div>
          <div class="num" style="font-size:12.5px">예상 갭 <b class="${cls(s.expGap)}">${f2(s.expGap)}%</b> · 종가 <b class="${cls(s.expRet)}">${f2(s.expRet)}%</b></div>
-         <div class="dim" style="font-size:11px">${futNote}</div></div></div>
+         <div class="dim" style="font-size:11px">${futNote}</div>
+         ${s.pUpRaw!=null&&Math.abs(s.pUp-s.pUpRaw)>=0.5?`<div class="dim" style="font-size:11px">자기 교정: 모형 ${s.pUpRaw.toFixed(0)}% → <b style="color:var(--accent)">${s.pUp.toFixed(0)}%</b></div>`:""}</div></div>
        <div><h4>왜 이 확률인가 <span class="dim" style="font-weight:400">(로지스틱 기여도, +는 올림)</span></h4><div class="contrib">${contrib}</div></div>
        <div><h4>표본 외 검증 <span class="grade g${s.grade}">${s.grade}</span></h4>
          <div class="kv"><span>방향 적중률 (최근 ${o.n}일)</span><b class="num">${pct(o.acc)}</b></div>
          <div class="kv"><span>찍기 기준선 (다수 방향)</span><span class="num">${pct(o.naive)}</span></div>
          <div class="kv"><span>확신 구간(≥60%/≤40%) 적중</span><span class="num">${o.hiAcc==null?"-":pct(o.hiAcc)} <span class="dim">(${o.hiN}회)</span></span></div>
          <div class="kv"><span>Brier 개선도(skill)</span><span class="num ${cls(o.skill)}">${f1(o.skill)}%</span></div>
-         <div class="kv"><span>갭 방향 적중률</span><span class="num">${pct(o.gapAcc)}</span></div></div>
+         <div class="kv"><span>갭 방향 적중률</span><span class="num">${pct(o.gapAcc)}</span></div>
+         <div class="kv"><span>선택된 최근 가중</span><span class="num">${o.halfLife?`반감기 ${o.halfLife}일`:"2년 균등"}</span></div>
+         <div class="kv"><span>종목별 치우침 보정</span><span class="num">${s.calibOffset==null?"-":f2(s.calibOffset)} <span class="dim">(실전 ${s.liveN||0}건)</span></span></div></div>
      </div>
      <div class="box" style="display:grid;gap:12px;align-content:start">
        <div><h4>연동 미국 종목 (자동 발굴)</h4>
@@ -295,6 +299,7 @@ function detail(d){
        <div><h4>${esc(top.name)} 어젯밤 등락 구간별 다음날 ${esc(s.name)}</h4>
        <table class="mini"><thead><tr><th>${esc(top.name)} 등락</th><th>일수</th><th>갭↑</th><th>종가↑</th><th>평균</th></tr></thead><tbody>${cond}</tbody></table></div>
        <div><h4>테마 연관 검증</h4>${checks}</div>
+       ${(s.decoupled||[]).length?`<div><h4>연동 해제 감지 <span class="dim" style="font-weight:400">(최근 60일 상관이 크게 꺾여 제외)</span></h4>${s.decoupled.map(x=>`<div class="kv"><span>${esc(x.name)} <span class="dim">${x.sym}</span></span><span class="num">2년 ${x.corr.toFixed(2)} → 최근 <span class="${cls(x.recent)}">${x.recent.toFixed(2)}</span></span></div>`).join("")}</div>`:""}
        <div><h4>갭 상승일 장중 흐름</h4><div class="kv"><span>시가 +0.5% 이상 출발 ${it.n}일 중 시가보다 낮게 끝난 비율</span><b class="num">${pct(it.fadePct)}</b></div>
          <div class="kv"><span>시가→종가 평균</span><span class="num ${cls(it.avg)}">${f2(it.avg)}%</span></div>
          <div class="dim" style="font-size:11px">${it.fadePct>55?"갭 상승 뒤 밀리는 경향이 있어 시초가 추격 매수는 불리했습니다.":it.fadePct!=null&&it.fadePct<45?"갭 상승 뒤에도 장중 더 오른 날이 많았습니다.":"갭 이후 장중 방향은 반반이었습니다."}</div></div>
@@ -303,12 +308,46 @@ function detail(d){
    </div></div>`;
 }
 
+function calibCard(d){
+  const c=d.calib; if(!c) return "";
+  if(!c.on) return `<div class="card"><div class="ch"><h2>자기 교정</h2><span class="sub">보정 자료가 부족해 아직 꺼져 있습니다 (표본 외 ${c.nOos}건, 실전 ${c.nLive}건)</span></div></div>`;
+  const u=c.up, cv=c.cv;
+  const shape=u.b<0.95?"모형이 과신하던 만큼 확률을 50% 쪽으로 당깁니다":u.b>1.05?"모형이 소심하던 만큼 확률을 넓힙니다":"보정 곡선은 거의 그대로입니다";
+  // 신뢰도 도표: 예측 확률(가로) vs 실제 상승 비율(세로), 대각선 = 완벽 보정
+  const Wd=330,H=230,m={l:34,r:10,t:10,b:28}, sx=v=>m.l+v/100*(Wd-m.l-m.r), sy=v=>m.t+(1-v/100)*(H-m.t-m.b);
+  let g=`<svg width="${Wd}" height="${H}" id="relsvg">`;
+  for(const v of [0,25,50,75,100]) g+=`<line x1="${sx(v)}" x2="${sx(v)}" y1="${m.t}" y2="${H-m.b}" stroke="#1a2236"/><text x="${sx(v)}" y="${H-12}" text-anchor="middle">${v}</text><line x1="${m.l}" x2="${Wd-m.r}" y1="${sy(v)}" y2="${sy(v)}" stroke="#1a2236"/><text x="${m.l-5}" y="${sy(v)+3}" text-anchor="end">${v}</text>`;
+  g+=`<line x1="${sx(0)}" y1="${sy(0)}" x2="${sx(100)}" y2="${sy(100)}" stroke="#41507a" stroke-dasharray="4 4"/><text x="${sx(94)}" y="${sy(97)}" text-anchor="end">완벽 보정</text>`;
+  const ser=(rel,col,key)=>{ let p=`<path d="${rel.map((q,i)=>(i?"L":"M")+sx(q.pred).toFixed(1)+","+sy(q.real).toFixed(1)).join("")}" fill="none" stroke="${col}" stroke-width="2"/>`;
+    rel.forEach((q,i)=>p+=`<circle cx="${sx(q.pred)}" cy="${sy(q.real)}" r="5" fill="${col}" stroke="var(--panel)" stroke-width="2" data-k="${key}" data-i="${i}"/>`); return p; };
+  g+=ser(u.relRaw,"#7d879e","raw")+ser(u.relCal,"var(--accent)","cal");
+  g+=`<text x="${Wd/2}" y="${H-1}" text-anchor="middle">예측한 확률 (%)</text></svg>`;
+  const hl=Object.entries(c.halfLives||{}).map(([k,v])=>`${k==="균등"?"2년 균등":"반감기 "+k+"일"} ${v}`).join(" · ");
+  const moved=(c.moved||[]).map(x=>`<div class="kv"><span>${esc(x.name)}</span><span class="num">${x.raw.toFixed(0)}% → <b style="color:var(--accent)">${x.cal.toFixed(0)}%</b></span></div>`).join("")||'<div class="dim" style="font-size:12px">3%p 이상 바뀐 종목이 없습니다.</div>';
+  return `<div class="card"><div class="ch"><h2>자기 교정</h2><span class="sub">채점 결과를 다시 학습해 확률을 스스로 고칩니다 · 매 계산마다 갱신</span></div>
+   <div class="detail" style="grid-template-columns:minmax(0,1fr) 360px minmax(0,1fr)">
+    <div class="box"><h4>교정 자료와 효과</h4>
+      <div class="kv"><span>표본 외 예측 (최근 60일 × 종목)</span><b class="num">${W(c.nOos)}건</b></div>
+      <div class="kv"><span>실전 사전예측 채점 (가중 ×${c.liveW})</span><b class="num">${W(c.nLive)}건</b></div>
+      <div class="kv"><span>Brier 교정 전 → 후 <span class="dim">(날짜 2분할 교차검증)</span></span><span class="num">${cv.before.toFixed(4)} → ${cv.after.toFixed(4)}</span></div>
+      <div class="kv"><span>개선</span><b class="num ${cv.gain>0?"up":"down"}">${f1(cv.gain)}%</b></div>
+      <div class="kv"><span>보정 곡선 p′=σ(a+b·logit p)</span><span class="num">a ${f2(u.a)}, b ${u.b.toFixed(2)}${c.curveUsed?"":" (효과 없어 미사용)"}</span></div>
+      <div class="dim" style="font-size:11.5px;margin:4px 0 8px">${shape}. 실전 기록이 쌓일수록 실전 성적이 교정을 주도합니다.</div>
+      <h4>그 밖의 자동 조정</h4>
+      <div class="kv"><span>최근 가중 선택 (종목 수)</span><span class="num" style="white-space:normal;text-align:right">${hl}</span></div>
+      <div class="kv"><span>연동 해제 감지로 후보를 뺀 종목</span><span class="num">${c.decoupled}개</span></div></div>
+    <div class="box"><h4>신뢰도 도표 <span style="display:inline-flex;gap:10px;font-weight:400;margin-left:auto"><span><i style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#7d879e"></i> 교정 전</span><span><i style="display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--accent)"></i> 교정 후</span></span></h4>${g}
+      <div class="dim" style="font-size:11px">점이 점선(완벽 보정)에 가까울수록 "70%라고 한 날 실제로 70% 올랐다"는 뜻입니다.</div></div>
+    <div class="box"><h4>오늘 교정으로 크게 바뀐 종목</h4>${moved}</div>
+   </div></div>`;
+}
+
 function track(d){
   const t=d.track||{};
   const bars=(t.days||[]).map(x=>`<i title="${dstr(x.date)} 적중 ${x.acc.toFixed(0)}% (${x.n}종목)" style="height:${Math.max(4,x.acc*.44)}px;background:${x.acc>=50?"var(--up)":"var(--down)"}"></i>`).join("");
   return `<div class="card"><div class="ch"><h2>예측 성적표</h2><span class="sub">장 시작 전에 저장한 예측을 실제 결과로 채점 (data/uslink_log.json)</span></div>
    <div class="track"><div><div class="k">채점된 예측</div><div class="v num">${t.n||0}</div><div class="dim" style="font-size:11px">저장된 날 ${t.logged||0}일</div></div>
-   <div><div class="k">종가 방향 적중</div><div class="v num">${t.acc==null?"-":pct(t.acc)}</div></div>
+   <div><div class="k">종가 방향 적중</div><div class="v num">${t.acc==null?"-":pct(t.acc)}</div><div class="dim" style="font-size:11px">교정 전 모형 ${t.accRaw==null?"-":pct(t.accRaw)}</div></div>
    <div><div class="k">갭 방향 적중</div><div class="v num">${t.gapAcc==null?"-":pct(t.gapAcc)}</div></div>
    <div><div class="k">상위 3종목 실제 상승 비율</div><div class="v num">${t.top3Up==null?"-":pct(t.top3Up)}</div></div>
    <div><div class="k">최근 일별 적중률</div><div class="days">${bars||'<span class="dim" style="font-size:12px">아침 9시 전에 한 번 열어 두면 그날부터 쌓입니다.</span>'}</div></div></div></div>`;
@@ -320,15 +359,22 @@ function method(){
    <p><b>2. 연동 종목 자동 발굴.</b> 한국 종목마다 미국 종목·ETF 40개와의 '다음날' 수익률 상관, 베타, t값을 구하고, 기간을 반으로 나눠도 방향이 같은지(안정성)를 봅니다. 테마상 연결은 가점만 주고 숫자가 약하면 '테마만, 통계 약함'으로 표시합니다.</p>
    <p><b>3. 확률.</b> 연동 종목 합성신호·미국 시장·반도체지수·VIX 변화·원/달러·자기 전일 수익률 6개로 L2 로지스틱 회귀를 학습해 P(종가↑), P(갭↑)를 냅니다. 미국 마감 뒤 S&amp;P500·나스닥100 선물이 움직였으면 그만큼 시장 특징에 더합니다.</p>
    <p><b>4. 정직한 검증.</b> 최근 60거래일은 종목 선택과 학습 모두에서 빼고 채점합니다. 등급 A는 Brier 개선 4% 이상이면서 적중률 56% 이상, B는 개선 1% 이상, C는 기준선과 비슷함을 뜻합니다. 실제 시장에서는 50%대 중반이면 의미 있는 수준이고, 70%를 넘는 숫자는 의심해야 합니다.</p>
-   <p><b>근거 문헌.</b> 신인석·함상문(2002), 「한·미간 주가변동의 상관관계 연구」, KDI 정책연구 24(2): 전날 미국 수익률이 한국 일간 수익률 예측에 유효. Rapach, Strauss &amp; Zhou(2013), <i>Journal of Finance</i> 68(4): 미국 수익률이 해외 시장 수익률을 선행. Cohen &amp; Frazzini(2008), <i>Journal of Finance</i> 63(4): 경제적으로 연결된 기업 사이의 수익률 선행. 자세한 내용은 함께 제공한 발명 설명서를 참고하세요.</p>
+   <p><b>5. 자기 교정.</b> ① 연동 종목의 최근 60일 상관이 2년 상관보다 통계적으로 크게 꺾이면(피셔 z &gt; 2) 연동 해제로 보고 후보에서 뺍니다. ② 최근 데이터에 더 큰 가중을 주는 반감기(균등·250일·120일) 중 표본 외 성적이 가장 좋은 것을 종목마다 고릅니다. ③ 표본 외 예측과 실전 사전예측의 채점 결과로 확률 보정 곡선과 종목별 치우침을 학습해 오늘 확률에 적용합니다. 교정 효과는 날짜를 둘로 나눈 교차검증으로 따로 재고, 효과가 없으면 곡선을 쓰지 않습니다.</p>
+   <p><b>근거 문헌.</b> Platt(1999), 확률 보정(Platt scaling). 신인석·함상문(2002), 「한·미간 주가변동의 상관관계 연구」, KDI 정책연구 24(2): 전날 미국 수익률이 한국 일간 수익률 예측에 유효. Rapach, Strauss &amp; Zhou(2013), <i>Journal of Finance</i> 68(4): 미국 수익률이 해외 시장 수익률을 선행. Cohen &amp; Frazzini(2008), <i>Journal of Finance</i> 63(4): 경제적으로 연결된 기업 사이의 수익률 선행. 자세한 내용은 함께 제공한 발명 설명서를 참고하세요.</p>
    <p><b>데이터.</b> 미국·선물·환율: Yahoo Finance 차트(비공식), 한국 일봉: 네이버 증권(비공식). 두 경로 모두 형식이 바뀌면 멈출 수 있습니다. 결과는 5분, 원자료는 10분 동안 data/ 폴더에 캐시합니다.</p>
   </div></div>`;
 }
 
 function render(){
   const d=st.data; header(d);
-  $("#main").innerHTML = tape(d) + `<div class="grid3">${themes(d)}${table(d)}${mine(d)}</div>` + detail(d) + track(d) + method();
-  bind(); pair();
+  $("#main").innerHTML = tape(d) + `<div class="grid3">${themes(d)}${table(d)}${mine(d)}</div>` + detail(d) + calibCard(d) + track(d) + method();
+  bind(); pair(); relTip();
+}
+function relTip(){
+  const c=st.data.calib; if(!c||!c.on) return;
+  document.querySelectorAll("#relsvg circle").forEach(e=>{ const q=c.up[e.dataset.k==="raw"?"relRaw":"relCal"][+e.dataset.i];
+    e.onmousemove=ev=>showTip(ev,`<b>${e.dataset.k==="raw"?"교정 전":"교정 후"}</b> ${q.lo.toFixed(0)}~${q.hi.toFixed(0)}% 구간<br>평균 예측 ${q.pred.toFixed(1)}% · 실제 상승 ${q.real.toFixed(1)}%<br>${q.n}건`);
+    e.onmouseleave=hideTip; });
 }
 
 function bind(){
