@@ -5,7 +5,8 @@
  * 이 Worker가 네이버 시세를 대신 받아 server.py 와 똑같은 형식(JSON)으로 돌려줍니다.
  *
  * 남용 방지
- *  - 허용 경로만: /api/quotes, /api/search, /api/detail, /api/ping  (그 외 404)
+ *  - 허용 경로만: /api/quotes, /api/search, /api/detail, /api/ping, /api/yahoo, /api/kbars  (그 외 404)
+ *  - /api/yahoo 는 미국→한국 연동 화면용. 정해진 미국 종목·지수·선물 목록과 한국 6자리코드.KS/.KQ 만 허용
  *  - 네이버의 정해진 주소(시세·검색·일봉·종목지표)만 호출 (임의 URL 중계 불가 = 오픈 프록시 아님)
  *  - 종목코드 형식 검사, 한 번에 최대 40종목
  *  - 응답 2초 캐시 (같은 요청이 몰려도 네이버 호출은 1번)
@@ -29,6 +30,11 @@ const FCHART = code => `https://fchart.stock.naver.com/sise.nhn?symbol=${code}&t
 const INTEGRATION = code => `https://m.stock.naver.com/api/stock/${code}/integration`;
 const FRGN = (code, page) => `https://finance.naver.com/item/frgn.naver?code=${code}&page=${page}`;
 const CACHE_SEC = 2;
+// 미국→한국 연동(uslink)용 Yahoo 차트 (비공식). 허용 심볼만 중계
+const YAHOO = (host, sym, range, iv) => `https://${host}/v8/finance/chart/${encodeURIComponent(sym)}?range=${range}&interval=${iv}&includePrePost=false`;
+const US_ALLOWED = new Set(("NVDA AMD MU AVGO TSM ASML AMAT LRCX SMH GEV CEG VST ETN SMR OKLO TSLA ALB LIT AAPL MSFT GOOGL META AMZN " +
+  "LLY NVO XBI LMT NOC RKLB ITA LNG XOM JPM GM F ISRG COIN MSTR BTC-USD NUE FCX ^GSPC ^IXIC ^SOX ^VIX KRW=X ES=F NQ=F").split(" "));
+const KBARS = code => `https://fchart.stock.naver.com/sise.nhn?symbol=${code}&timeframe=day&count=520&requestType=0`;
 
 export default {
   async fetch(request, env, ctx) {
@@ -47,7 +53,31 @@ export default {
 
     const url = new URL(request.url);
     try {
-      if (url.pathname === "/api/ping") return json({ ok: true, server: "stock-announcer-worker", version: 1 }, 200, cors);
+      if (url.pathname === "/api/ping") return json({ ok: true, server: "stock-announcer-worker", version: 2, uslink: true }, 200, cors);
+
+      // 미국·선물·환율 일봉/15분봉 (Yahoo) — 원본 JSON 그대로
+      if (url.pathname === "/api/yahoo") {
+        const sym = (url.searchParams.get("sym") || "").trim();
+        const iv = url.searchParams.get("iv") === "15m" ? "15m" : "1d";
+        const range = iv === "15m" ? "5d" : "2y";
+        if (!US_ALLOWED.has(sym) && !/^\d{6}\.(KS|KQ)$/.test(sym)) return json({ ok: false, error: "symbol not allowed" }, 400, cors);
+        let last;
+        for (const host of ["query1.finance.yahoo.com", "query2.finance.yahoo.com"]) {
+          try {
+            const t = await getText(YAHOO(host, sym, range, iv), ctx, iv === "15m" ? 120 : 600, { "Referer": "https://finance.yahoo.com/" });
+            return new Response(t, { status: 200, headers: { ...cors, "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" } });
+          } catch (e) { last = e; }
+        }
+        return json({ ok: false, error: String(last && last.message || last) }, 502, cors);
+      }
+
+      // 한국 일봉 2년 (네이버 fchart) — server.py 의 parse_bars 와 같은 형식
+      if (url.pathname === "/api/kbars") {
+        const code = (url.searchParams.get("code") || "").trim();
+        if (!/^\d{6}$/.test(code)) return json({ ok: false, error: "bad code" }, 400, cors);
+        const bars = parseBars(await getText(KBARS(code), ctx, 600));
+        return json({ ok: bars.length > 0, code, bars }, 200, cors);
+      }
 
       if (url.pathname === "/api/quotes") {
         const codes = (url.searchParams.get("codes") || "").split(",").map(s => s.trim())
@@ -110,13 +140,13 @@ function json(obj, status, headers) {
 
 // 네이버 호출 + 캐시 (Cloudflare Cache API). ttl초 동안 같은 주소는 재사용
 async function getJson(target, ctx) { return JSON.parse(await getText(target, ctx, CACHE_SEC)); }
-async function getText(target, ctx, ttl) {
+async function getText(target, ctx, ttl, extra) {
   const cache = caches.default;
   const key = new Request(target);
   let res = await cache.match(key);
   if (!res) {
-    const r = await fetch(target, { headers: { "User-Agent": UA, "Referer": "https://finance.naver.com/", "Accept": "application/json, text/plain, */*" } });
-    if (!r.ok) throw new Error(`naver ${r.status}`);
+    const r = await fetch(target, { headers: { "User-Agent": UA, "Referer": "https://finance.naver.com/", "Accept": "application/json, text/plain, */*", ...(extra || {}) } });
+    if (!r.ok) throw new Error(`${new URL(target).hostname} ${r.status}`);
     const buf = await r.arrayBuffer();
     const ctype = (r.headers.get("Content-Type") || "").toLowerCase();
     let text;

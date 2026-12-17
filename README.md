@@ -27,6 +27,31 @@ Pages는 정적 사이트라 네이버 시세를 직접 못 받습니다. `worke
 
 Worker는 네이버의 정해진 시세·검색 주소만 호출하고(임의 주소 중계 불가), `cncnature.github.io`와 `localhost:8765`에서 온 요청만 받으며, 같은 요청은 2초 캐시합니다. 다른 사이트 주소에서 쓰려면 `worker.js` 맨 위 `ALLOWED_ORIGINS`에 추가하세요. **[추정]** 네이버가 Cloudflare 서버의 요청을 막으면 동작하지 않을 수 있습니다(연결 확인 버튼으로 바로 알 수 있음).
 
+### 📱 휴대폰에서 미국→한국 연동 보기 (Worker 중계 + 휴대폰에서 계산)
+
+`worker/worker.js` 에 미국 시세 중계(`/api/yahoo`)와 국내 2년 일봉(`/api/kbars`)이 들어 있습니다. 확률 계산은 Worker 무료 플랜의 CPU 제한(요청당 10ms) 때문에 Worker 가 아니라 **휴대폰 브라우저**에서 `static/uslink-engine.js` 로 합니다(PC의 `uslink.py` 와 같은 계산, 데모 데이터로 소수점 14자리까지 일치 확인).
+
+**처음 한 번 (PC, 10분)**
+1. https://dash.cloudflare.com 에 가입·로그인 (무료, 카드 등록 필요 없음)
+2. 왼쪽 메뉴 **Workers & Pages** → **Create application**
+3. 둘 중 하나
+   - (권장) **Import a repository** → GitHub 연결 → `cncnature/stock-announcer` 선택 → 그대로 **Deploy**. 이후 GitHub 에 새 코드가 올라가면 Cloudflare 가 다시 배포합니다 **[추정: Workers Builds 기본 동작, 대시보드 Deployments 탭에서 확인]**
+   - (간단) **Start with Hello World** → 이름 `stock-announcer-api` → **Deploy** → **Edit code** → 왼쪽 파일 내용을 모두 지우고 `worker/worker.js` 전체를 붙여넣기 → 오른쪽 위 **Deploy**
+4. 배포 화면에 나온 주소 `https://stock-announcer-api.<내아이디>.workers.dev` 복사
+5. 확인: PC 브라우저 주소창에 `그주소/api/ping` → `"uslink": true` 가 보이면 새 버전입니다. `그주소/api/yahoo?sym=NVDA` 를 열어 숫자가 가득한 글자가 나오면 미국 시세 중계도 정상입니다.
+
+**휴대폰에서**
+1. 휴대폰 브라우저로 https://cncnature.github.io/stock-announcer/uslink.html 열기
+2. '시세 중계 주소' 칸에 위 Worker 주소 붙여넣고 **연결** (주가 아나운서 설정의 '시세 중계 주소'와 같은 값이라 한쪽에만 넣어도 됩니다)
+3. 미국 시세 약 50개 + 국내 일봉 약 40개를 받고(20~40초) 휴대폰에서 계산합니다. 결과는 5분 동안 휴대폰에 저장돼 다시 열면 바로 보입니다.
+4. 내 종목을 함께 보려면 같은 주소의 메인 화면(https://cncnature.github.io/stock-announcer/)에서 종목을 추가하거나, 설정 → GitHub 동기화로 PC 목록을 불러오세요.
+5. 홈 화면에 추가(아이폰 Safari: 공유 → 홈 화면에 추가 / 안드로이드 Chrome: ⋮ → 홈 화면에 추가)하면 앱처럼 열 수 있습니다.
+
+**알아둘 점**
+- 휴대폰 화면의 예측 성적표·자기 교정 기록은 **그 휴대폰 브라우저**에 따로 쌓입니다(PC 의 `data/uslink_log.json` 과 별개).
+- Worker 무료 한도는 하루 10만 요청이고, 한 번 계산에 약 100요청입니다. Worker 가 같은 시세를 10분 동안 캐시합니다.
+- Yahoo 가 Cloudflare 서버의 요청을 막으면 오류 화면에 이유가 나옵니다. 그 경우 PC(start.bat)에서는 계속 쓸 수 있습니다.
+
 ### GitHub 로그인으로 종목 동기화
 설정 → **☁ GitHub 로그인**에서 GitHub 토큰(권한은 `gist`만)으로 로그인하면, 내 계정의 **비밀 Gist** 하나에 종목·평균가·수량·목표가·손절가를 저장합니다. PC(`localhost`)와 GitHub Pages, 다른 PC 어디서 열든 같은 목록을 쓰고, 수정하면 자동 저장됩니다.
 - 토큰 만들기: https://github.com/settings/tokens/new?scopes=gist&description=stock-announcer

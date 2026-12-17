@@ -100,6 +100,7 @@ svg text{font-family:var(--mono);font-size:10px;fill:var(--muted)}
 .method p{margin:0 0 8px;break-inside:avoid}.method b{color:var(--text)}
 .loading{display:flex;align-items:center;gap:10px;padding:28px;justify-content:center;color:var(--muted)}
 .spin{width:18px;height:18px;border:2px solid var(--line2);border-top-color:var(--accent);border-radius:50%;animation:sp 1s linear infinite}@keyframes sp{to{transform:rotate(360deg)}}
+@media (max-width:700px){ .pbar .t{width:44px} .tw th:nth-child(5),.tw td:nth-child(5),.tw th:nth-child(6),.tw td:nth-child(6),.tw th:nth-child(8),.tw td:nth-child(8){display:none} .bar{padding:8px 10px} main{padding:10px} }
 .err{margin:0;padding:12px 18px;background:rgba(255,77,94,.08);border:1px solid rgba(255,77,94,.3);border-radius:10px;color:#ffb3ba}
 </style>
 </head>
@@ -112,6 +113,7 @@ svg text{font-family:var(--mono);font-size:10px;fill:var(--muted)}
     <span class="pill" id="pSrc">연결 중</span>
     <span class="pill num muted" id="pGen">-</span>
     <div class="spacer"></div>
+    <button class="btn" id="bApi" title="Cloudflare Worker 시세 중계 주소 (휴대폰용)">⚙ 중계</button>
     <button class="btn" id="bDemo" title="가상 데이터로 전체 흐름 확인">데모 데이터</button>
     <button class="btn" id="bSay" title="어젯밤 미국과 오늘 확률 상위·내 종목을 음성으로 듣기">🗣 아침 브리핑</button>
     <button class="btn" id="bRefresh">↻ 다시 계산</button>
@@ -124,6 +126,7 @@ svg text{font-family:var(--mono);font-size:10px;fill:var(--muted)}
 </main>
 <div class="tip" id="tip"></div>
 
+<script src="uslink-engine.js"></script>
 <script>
 "use strict";
 const $=s=>document.querySelector(s);
@@ -142,23 +145,71 @@ function holdings(){
   try{ const d=JSON.parse(localStorage.getItem(LS_KEY)); return (d&&d.holdings||[]).filter(h=>/^\d{6}$/.test(h.code)); }catch(e){ return []; }
 }
 
+function settingsObj(){ try{ return JSON.parse(localStorage.getItem(LS_KEY))||null; }catch(e){ return null; } }
+function apiBase(){ const d=settingsObj(); return String(d&&d.settings&&d.settings.apiBase||"").trim().replace(/\/+$/,""); }
+function saveApiBase(v){
+  const d=settingsObj()||{holdings:[],settings:{}}; d.settings=d.settings||{}; d.settings.apiBase=v;
+  localStorage.setItem(LS_KEY, JSON.stringify(d));   // 주가 아나운서 '설정 → 시세 중계 주소' 와 같은 값
+}
+const onStatic=()=>!/^(localhost|127\.0\.0\.1)$/.test(location.hostname);
+const loadingHtml=t=>`<div class="loading"><div class="spin"></div><span id="loadMsg">${t}</span></div>`;
+
+// 휴대폰(GitHub Pages) 등 server.py 가 없을 때: Worker 주소 입력 카드
+function setupCard(msg){
+  $("#main").innerHTML=`<div class="card" style="max-width:720px;margin:10px auto;padding:16px 18px">
+    <h2 style="margin:0 0 6px;font-size:16px">시세 중계 주소(Cloudflare Worker)를 넣어 주세요</h2>
+    <p class="muted" style="margin:0 0 12px">이 화면은 미국·한국 시세를 Worker 로 받아 휴대폰에서 직접 계산합니다. 주가 아나운서 설정의 '시세 중계 주소'와 같은 값입니다.</p>
+    ${msg?`<p class="err" style="margin:0 0 10px">${msg}</p>`:""}
+    <div style="display:flex;gap:8px;flex-wrap:wrap"><input id="apiIn" value="${esc(apiBase())}" placeholder="https://stock-announcer-api.내아이디.workers.dev"
+      style="flex:1;min-width:220px;background:var(--panel2);border:1px solid var(--line2);border-radius:9px;padding:8px 10px;color:var(--text)">
+      <button class="btn primary" id="apiSave">연결</button><button class="btn" id="apiDemo">데모로 보기</button></div>
+    <p class="dim" style="font-size:12px;margin:10px 0 0">Worker 배포 방법은 저장소 README의 '휴대폰에서 보기' 절을 참고하세요.</p></div>`;
+  $("#apiSave").onclick=async()=>{ let v=$("#apiIn").value.trim().replace(/\/+$/,""); if(v&&!/^https?:\/\//.test(v)) v="https://"+v; saveApiBase(v); st.demo=false; load(true); };
+  $("#apiDemo").onclick=()=>{ st.demo=true; load(true); };
+}
+
+async function runBrowser(base, hs, force){
+  // Worker 가 미국 중계를 지원하는 새 버전인지 확인
+  let ping=null; try{ ping=await (await fetch(base+"/api/ping",{cache:"no-store"})).json(); }catch(e){}
+  if(!ping) return {setup:`Worker(${esc(base)})에 연결하지 못했습니다. 주소를 확인해 주세요.`};
+  if(!ping.uslink) return {setup:"Worker 가 예전 버전입니다. 저장소의 새 worker.js 로 다시 배포(Deploy)해 주세요. 미국 시세 중계(/api/yahoo)가 추가됐습니다."};
+  const key="uslink.last:"+hs.map(h=>h.code).join(",");
+  if(!force){ try{ const c=JSON.parse(localStorage.getItem(key)); if(c&&Date.now()-c.t<5*60e3) return c.d; }catch(e){} }
+  st.engine=new USLink.Engine(new USLink.WorkerSource(base));
+  const names={}; hs.forEach(h=>names[h.code]=h.name);
+  const codes=[...new Set([...hs.map(h=>h.code), ...USLink.KR_UNIVERSE.map(x=>x[0])])];
+  const d=await st.engine.run(codes, names, (n,t)=>{ const m=$("#loadMsg"); if(m) m.textContent=`시세 받는 중 ${n}/${t} · 받은 뒤 휴대폰에서 직접 계산합니다`; });
+  d.mine=hs.map(h=>h.code);
+  if(d.ok){ try{ localStorage.setItem(key, JSON.stringify({t:Date.now(), d})); }catch(e){} }
+  return d;
+}
+
 async function load(force){
   const hs=holdings();
-  const qs=new URLSearchParams({codes:hs.map(h=>h.code).join(","), names:hs.map(h=>`${h.code}:${(h.name||"").replace(/[,:]/g," ")}`).join(","), demo:st.demo?"1":"0", force:force?"1":"0"});
   $("#bDemo").classList.toggle("on",st.demo);
-  if(force||!st.data) $("#main").innerHTML=`<div class="loading"><div class="spin"></div>${st.demo?"데모 데이터로 계산 중…":"미국 종목 40여 개와 한국 종목의 2년치 일봉을 맞춰 계산하고 있습니다 (처음 한 번은 20~40초)…"}</div>`;
-  let d=null;
-  try{
-    const r=await fetch("/api/uslink?"+qs, {cache:"no-store"});
-    d=await r.json();
-  }catch(e){
-    // 서버 없이 연 경우(GitHub Pages 등): 저장된 데모 스냅샷
-    try{ d=await (await fetch("uslink-demo.json")).json(); st.staticMode=true; st.demo=true; d.mine=d.mine||[]; }catch(e2){}
+  if(force||!st.data) $("#main").innerHTML=loadingHtml(st.demo?"데모 데이터로 계산 중…":"미국 종목 40여 개와 한국 종목의 2년치 일봉을 맞춰 계산하고 있습니다…");
+  let d=null; st.mode=null; st.staticMode=false;
+  const base=apiBase();
+  if(!st.demo && base){
+    st.mode="browser";
+    try{ d=await runBrowser(base, hs, force); }catch(e){ d={ok:false,error:e.message}; }
+    if(d&&d.setup){ setupCard(d.setup); return; }
+  } else {
+    const qs=new URLSearchParams({codes:hs.map(h=>h.code).join(","), names:hs.map(h=>`${h.code}:${(h.name||"").replace(/[,:]/g," ")}`).join(","), demo:st.demo?"1":"0", force:force?"1":"0"});
+    try{
+      const r=await fetch("/api/uslink?"+qs, {cache:"no-store"});
+      d=await r.json(); st.mode="server";
+    }catch(e){
+      if(!st.demo && onStatic()){ setupCard(""); return; }
+      // 서버 없이 연 경우(GitHub Pages 등): 저장된 데모 스냅샷
+      try{ d=await (await fetch("uslink-demo.json")).json(); st.staticMode=true; st.demo=true; d.mine=d.mine||[]; }catch(e2){}
+    }
   }
   if(!d){ $("#main").innerHTML=`<p class="err">로컬 서버(server.py)에 연결하지 못했습니다. start.bat 으로 서버를 켠 뒤 http://localhost:8765/uslink.html 을 여세요.</p>`; return; }
   if(!d.ok){
     $("#main").innerHTML=`<p class="err">계산하지 못했습니다: ${esc(d.error)}<br><small>${esc((d.errors||[]).slice(0,5).join(" / "))}</small><br><br>
-      Yahoo Finance(미국 시세) 접속이 막혔거나 일시적으로 거절됐을 수 있습니다. 잠시 뒤 다시 시도하거나 <button class="btn" onclick="st.demo=true;load(true)">데모 데이터로 보기</button></p>`;
+      Yahoo Finance(미국 시세) 접속이 막혔거나 일시적으로 거절됐을 수 있습니다. 잠시 뒤 다시 시도하거나 <button class="btn" onclick="st.demo=true;load(true)">데모 데이터로 보기</button>
+      ${st.mode==="browser"?' <button class="btn" onclick="setupCard(\'\')">중계 주소 바꾸기</button>':""}</p>`;
     return;
   }
   st.data=d;
@@ -172,7 +223,7 @@ function header(d){
   s.className="pill "+(d.provisional?"warn":"ok");
   $("#pTarget").innerHTML=`예측 대상 <b class="num">${dstr(d.target)}</b> 한국장${d.krOpen?" · 장중(실제 등락 비교)":""}`;
   const p=$("#pSrc");
-  p.textContent=d.demo?(st.staticMode?"데모 스냅샷 (서버 없음)":"데모 데이터 (가상)"):"실데이터 · Yahoo + 네이버";
+  p.textContent=d.demo?(st.staticMode?"데모 스냅샷 (서버 없음)":"데모 데이터 (가상)"):(d.engine==="browser"?"실데이터 · Worker 중계 · 이 기기에서 계산":"실데이터 · Yahoo + 네이버");
   p.className="pill "+(d.demo?"demo":"ok");
   $("#pGen").textContent=`${d.generatedAt} · ${d.elapsed}s`;
 }
@@ -345,7 +396,7 @@ function calibCard(d){
 function track(d){
   const t=d.track||{};
   const bars=(t.days||[]).map(x=>`<i title="${dstr(x.date)} 적중 ${x.acc.toFixed(0)}% (${x.n}종목)" style="height:${Math.max(4,x.acc*.44)}px;background:${x.acc>=50?"var(--up)":"var(--down)"}"></i>`).join("");
-  return `<div class="card"><div class="ch"><h2>예측 성적표</h2><span class="sub">장 시작 전에 저장한 예측을 실제 결과로 채점 (data/uslink_log.json)</span></div>
+  return `<div class="card"><div class="ch"><h2>예측 성적표</h2><span class="sub">장 시작 전에 저장한 예측을 실제 결과로 채점 (${(d.track||{}).storage==="browser"?"이 기기 브라우저에 저장":"data/uslink_log.json"})</span></div>
    <div class="track"><div><div class="k">채점된 예측</div><div class="v num">${t.n||0}</div><div class="dim" style="font-size:11px">저장된 날 ${t.logged||0}일</div></div>
    <div><div class="k">종가 방향 적중</div><div class="v num">${t.acc==null?"-":pct(t.acc)}</div><div class="dim" style="font-size:11px">교정 전 모형 ${t.accRaw==null?"-":pct(t.accRaw)}</div></div>
    <div><div class="k">갭 방향 적중</div><div class="v num">${t.gapAcc==null?"-":pct(t.gapAcc)}</div></div>
@@ -396,7 +447,11 @@ async function pair(){
   $("#pairTitle").textContent=`산점도: ${s.drivers.find(x=>x.sym===sym)?.name||sym} 어젯밤 → ${s.name} 다음날`;
   if(st.staticMode){ box.innerHTML='<div class="empty">서버 없이 연 데모 스냅샷에서는 산점도를 그리지 않습니다.</div>'; return; }
   box.innerHTML='<div class="loading"><div class="spin"></div></div>';
-  let p; try{ p=await (await fetch(`/api/uslink/pair?kr=${s.code}&us=${encodeURIComponent(sym)}&demo=${st.demo?1:0}`)).json(); }catch(e){}
+  let p;
+  try{
+    if(st.mode==="browser"){ if(!st.engine) st.engine=new USLink.Engine(new USLink.WorkerSource(apiBase())); p=await st.engine.pair(s.code, sym); }
+    else p=await (await fetch(`/api/uslink/pair?kr=${s.code}&us=${encodeURIComponent(sym)}&demo=${st.demo?1:0}`)).json();
+  }catch(e){}
   if(!p||!p.ok){ box.innerHTML='<div class="empty">산점도 데이터를 받지 못했습니다.</div>'; return; }
   const Wd=box.clientWidth||420, H=250, m={l:38,r:10,t:10,b:26};
   const xs=p.points.map(q=>q[0]), ys=p.points.map(q=>q[1]);
@@ -447,6 +502,7 @@ $("#bSay").onclick=()=>{ if(!("speechSynthesis" in window)) return; speechSynthe
   const u=new SpeechSynthesisUtterance(briefing()); u.lang="ko-KR"; u.rate=1.05;
   const v=speechSynthesis.getVoices().find(v=>/ko/i.test(v.lang)); if(v) u.voice=v; speechSynthesis.speak(u); };
 $("#bRefresh").onclick=()=>load(true);
+$("#bApi").onclick=()=>setupCard("");
 $("#bDemo").onclick=()=>{ st.demo=!st.demo; st.staticMode=false; load(true); };
 load(false);
 </script>
