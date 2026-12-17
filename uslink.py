@@ -97,6 +97,7 @@ def decay(n, hl):
 
 
 FEATURES = ["연동종목 합성", "미국 시장", "반도체지수", "VIX 변화", "원/달러", "자기 전일"]
+ENGINE_VERSION = 4   # static/uslink-engine.js 의 ENGINE_VERSION 과 맞출 것
 TEST_DAYS = 60
 MIN_ROWS = 160      # 이보다 짧으면 '신규 상장(신뢰도 낮음)' 모드: 축소 모형 + 대리 종목 혼합
 MIN_OWN = 40        # 이보다 짧으면 자체 모형 없이 대리 종목만
@@ -566,10 +567,11 @@ class Engine:
                 last_us[s] = {"ret": r * 100, "date": d, "stale": d != sess}
         themes = self._themes(last_us)
 
-        stocks, young = [], []
+        stocks, young, skipped = [], [], {}
         for c in codes:
             ser = K.get(c)
             if not ser:
+                skipped[c] = "국내 일봉을 받지 못함 (네이버 응답 실패 또는 거래정지·상장폐지)"
                 continue
             try:
                 st = self._stock(c, ser, U, target, sess, fut, kr_open)
@@ -577,8 +579,11 @@ class Engine:
                     young.append(st)
                 elif st:
                     stocks.append(st)
+                else:
+                    skipped[c] = "학습 가능한 거래일이 없음"
             except Exception as e:  # noqa
                 self.src.errors.append(f"{c} model: {e}")
+                skipped[c] = f"계산 오류: {e}"
         base_stocks = list(stocks)
         for st in young:
             try:
@@ -586,9 +591,10 @@ class Engine:
                 if b:
                     stocks.append(b)
                 else:
-                    self.src.errors.append(f"{st['code']}: 기록 {st['n']}일, 대리 종목을 찾지 못함")
+                    skipped[st["code"]] = f"기록이 {st['n']}거래일뿐이고 같이 움직인 대리 종목도 찾지 못함"
             except Exception as e:  # noqa
                 self.src.errors.append(f"{st['code']} proxy: {e}")
+                skipped[st["code"]] = f"계산 오류: {e}"
         log = self._load_log()
         calib = self._calibrate(stocks, log, K, target)
         stocks.sort(key=lambda s: -s["pUp"])
@@ -605,7 +611,8 @@ class Engine:
             "usMovers": sorted(({"sym": s, "name": US_TICKERS[s][0], "themes": US_TICKERS[s][1], **last_us[s]}
                                 for s in US_TICKERS if s in last_us), key=lambda x: -x["ret"]),
             "themes": themes, "stocks": stocks, "track": track, "calib": calib,
-            "features": FEATURES, "themeNames": THEMES, "errors": self.src.errors[:20],
+            "features": FEATURES, "themeNames": THEMES, "errors": self.src.errors[:20], "engineVersion": ENGINE_VERSION,
+            "skipped": [{"code": c, "name": KR_NAME.get(c, c), "reason": r} for c, r in skipped.items()],
         }
 
     def _themes(self, last_us):

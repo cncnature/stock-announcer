@@ -56,6 +56,7 @@ const KR_NAME = {}, KR_THEME = {};
 for (const [c, n, t] of KR_UNIVERSE) { KR_NAME[c] = n; KR_THEME[c] = t; }
 const FEATURES = ["연동종목 합성", "미국 시장", "반도체지수", "VIX 변화", "원/달러", "자기 전일"];
 const HALF_LIVES = [null, 250, 120];
+const ENGINE_VERSION = 4;   // uslink.py 와 맞출 것. 바뀌면 브라우저의 예전 계산 캐시를 버린다
 const TEST_DAYS = 60, MIN_ROWS = 160, MIN_OWN = 40, IPO_SKIP = 5;   // 160일 미만 = 신규 상장 모드(축소 모형 + 대리 종목 혼합)
 
 // ---------------------------------------------------------------- 수학
@@ -300,16 +301,18 @@ class Engine {
       if (r != null) lastUs[s] = { ret: r * 100, date: d, stale: d !== sess };
     }
     const themes = this.themes(lastUs);
-    const stocks = [], young = [];
+    const stocks = [], young = [], skipped = {};
     for (const c of codes) {
-      if (!K[c]) continue;
-      try { const st = this.stock(c, K[c], U, target, sess, fut); if (st && (st.needProxy || st.young)) young.push(st); else if (st) stocks.push(st); }
-      catch (e) { this.src.errors.push(`${c} model: ${e.message}`); }
+      if (!K[c]) { skipped[c] = "국내 일봉을 받지 못함 (" + (this.src.errors.find(e => e.startsWith(c) || e.includes(" " + c + ":")) || "Worker/네이버 응답 실패") + ")"; continue; }
+      try {
+        const st = this.stock(c, K[c], U, target, sess, fut);
+        if (st && (st.needProxy || st.young)) young.push(st); else if (st) stocks.push(st); else skipped[c] = "학습 가능한 거래일이 없음";
+      } catch (e) { this.src.errors.push(`${c} model: ${e.message}`); skipped[c] = "계산 오류: " + e.message; }
     }
     const baseStocks = [...stocks];
     for (const st of young) {
-      try { const b = this.proxyBlend(st, K, baseStocks, target); if (b) stocks.push(b); else this.src.errors.push(`${st.code}: 기록 ${st.n}일, 대리 종목을 찾지 못함`); }
-      catch (e) { this.src.errors.push(`${st.code} proxy: ${e.message}`); }
+      try { const b = this.proxyBlend(st, K, baseStocks, target); if (b) stocks.push(b); else skipped[st.code] = `기록이 ${st.n}거래일뿐이고 같이 움직인 대리 종목도 찾지 못함`; }
+      catch (e) { this.src.errors.push(`${st.code} proxy: ${e.message}`); skipped[st.code] = "계산 오류: " + e.message; }
     }
     const log = this.demo ? {} : this.loadLog();
     const calib = this.calibrate(stocks, log, K, target);
@@ -325,7 +328,8 @@ class Engine {
       futures: Object.fromEntries(Object.entries(drift).map(([k, v]) => [k, { name: FUTURES[k], drift: v * 100 }])),
       market,
       usMovers: Object.keys(US_TICKERS).filter(s => lastUs[s]).map(s => ({ sym: s, name: US_TICKERS[s][0], themes: US_TICKERS[s][1], ...lastUs[s] })).sort((a, b) => b.ret - a.ret),
-      themes, stocks, track, calib, features: FEATURES, themeNames: THEMES, errors: this.src.errors.slice(0, 20),
+      themes, stocks, track, calib, features: FEATURES, themeNames: THEMES, errors: this.src.errors.slice(0, 20), engineVersion: ENGINE_VERSION,
+      skipped: Object.entries(skipped).map(([c, r]) => ({ code: c, name: KR_NAME[c] || c, reason: r })),
     };
   }
 
@@ -593,6 +597,6 @@ class Engine {
   }
 }
 
-const api = { Engine, WorkerSource, Series, yahooSeries, KR_UNIVERSE, US_TICKERS, MARKET, FUTURES, THEMES, FEATURES };
+const api = { ENGINE_VERSION, Engine, WorkerSource, Series, yahooSeries, KR_UNIVERSE, US_TICKERS, MARKET, FUTURES, THEMES, FEATURES };
 if (typeof module !== "undefined" && module.exports) module.exports = api; else root.USLink = api;
 })(typeof self !== "undefined" ? self : this);
