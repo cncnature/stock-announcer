@@ -56,7 +56,7 @@ const KR_NAME = {}, KR_THEME = {};
 for (const [c, n, t] of KR_UNIVERSE) { KR_NAME[c] = n; KR_THEME[c] = t; }
 const FEATURES = ["연동종목 합성", "미국 시장", "반도체지수", "VIX 변화", "원/달러", "자기 전일"];
 const HALF_LIVES = [null, 250, 120];
-const ENGINE_VERSION = 4;   // uslink.py 와 맞출 것. 바뀌면 브라우저의 예전 계산 캐시를 버린다
+const ENGINE_VERSION = 5;   // uslink.py 와 맞출 것. 바뀌면 브라우저의 예전 계산 캐시를 버린다
 const TEST_DAYS = 60, MIN_ROWS = 160, MIN_OWN = 40, IPO_SKIP = 5;   // 160일 미만 = 신규 상장 모드(축소 모형 + 대리 종목 혼합)
 
 // ---------------------------------------------------------------- 수학
@@ -179,6 +179,130 @@ function reliability(S, fn = p => p, bins = [0, .35, .45, .5, .55, .65, 1.01]) {
   return out;
 }
 
+// ---------------------------------------------------------------- 외부 신호 (AI Trade Desk · 퀀텀의 신)
+// 두 저장소의 커밋 기록으로 '그 시각에 공개돼 있던' 신호를 되살리고, 예측일 09:00 KST 전 스냅숏만 쓴다 (uslink.py 와 같은 계산)
+const EXT_SOURCES = [["atd", "ai-trade-desk", "docs/data/latest.json"], ["qg", "quantum-god", "docs/data/latest.json"], ["hy", "quantum-god", "docs/data/hyean.json"]];
+const EXT_KEYS = { atd_h5: "AI Trade Desk · 외국인 보유율 상위 그룹", atd_pick: "AI Trade Desk · 검증 통과 후보",
+  qg_veto: "퀀텀의 신 · 악재 공시 거부 목록", qg_hyean: "퀀텀의 신 · 혜안 카드 점수" };
+const EXT_MIN_EVENTS = 20, EXT_MAX_CODES = 80, EXT_MIN_GAIN = 0.3;
+function extExtract(kind, d) {
+  const sig = {}, put = (c, n, k, v) => { c = String(c); sig[c] = sig[c] || { _name: n }; sig[c][k] = v; };
+  try {
+    if (kind === "atd") { for (const p of ((d.h5 || {}).picks || [])) put(p.code, p.name, "atd_h5", 1); for (const p of (d.picks || [])) put(p.code, p.name, "atd_pick", 1); }
+    else if (kind === "qg") { for (const c of Object.keys(d.veto || {})) put(c, undefined, "qg_veto", 1); }
+    else if (kind === "hy") { for (const c of (d.cards || [])) put(c.code, c.name, "qg_hyean", (+c.score || 0) / 10); }
+  } catch (e) {}
+  for (const v of Object.values(sig)) if (v._name === undefined) delete v._name;
+  return sig;
+}
+function extForDay(archive, d) {
+  const lim = d + "0900", lo = ymdUTC(Date.UTC(+d.slice(0, 4), +d.slice(4, 6) - 1, +d.slice(6, 8)) - 5 * 86400e3) + "0900";
+  const out = {}, seen = new Set();
+  for (const snap of archive) {
+    if (seen.has(snap.src) || !(lo <= snap.t && snap.t < lim)) continue;
+    seen.add(snap.src);
+    for (const [c, kv] of Object.entries(snap.sig)) out[c] = Object.assign(out[c] || {}, kv);
+  }
+  return out;
+}
+function extCodes(archive, limit = EXT_MAX_CODES) {
+  const seen = [];
+  for (const snap of archive) for (const [c, kv] of Object.entries(snap.sig)) {
+    if (kv._name && !KR_NAME[c]) KR_NAME[c] = kv._name;
+    if (!seen.includes(c) && /^\d{6}$/.test(c)) seen.push(c);
+  }
+  return seen.slice(0, limit);
+}
+class ExtSignals {
+  constructor() { this.errors = []; }
+  ls(k, v) { try { if (v === undefined) return JSON.parse(localStorage.getItem(k)); localStorage.setItem(k, JSON.stringify(v)); } catch (e) { return null; } }
+  async archive() {
+    const snaps = [];
+    for (const [kind, repo, path] of EXT_SOURCES) {
+      let commits = null;
+      const ck = `uslink.extc:${kind}`, c0 = this.ls(ck);
+      if (c0 && Date.now() - c0.t < 30 * 60e3) commits = c0.v;
+      else {
+        try {
+          const r = await fetch(`https://api.github.com/repos/cncnature/${repo}/commits?path=${encodeURIComponent(path)}&per_page=100`);
+          if (!r.ok) throw new Error("HTTP " + r.status);
+          commits = (await r.json()).slice(0, 60).map(c => [c.sha, c.commit.committer.date]);
+          this.ls(ck, { t: Date.now(), v: commits });
+        } catch (e) { this.errors.push(`${repo} 커밋 목록: ${e.message}`); commits = c0 ? c0.v : []; }
+      }
+      const jobs = commits.map(async ([sha, date]) => {
+        const tk = ymdUTC(Date.parse(date) + 9 * 3600e3) + new Date(Date.parse(date) + 9 * 3600e3).toISOString().slice(11, 16).replace(":", "");
+        const key = `uslink.ext:${kind}:${sha.slice(0, 12)}`;
+        let sig = this.ls(key);
+        if (!sig) {
+          try { const r = await fetch(`https://raw.githubusercontent.com/cncnature/${repo}/${sha}/${path}`); if (!r.ok) throw new Error("HTTP " + r.status); sig = extExtract(kind, await r.json()); this.ls(key, sig); }
+          catch (e) { this.errors.push(`${repo}@${sha.slice(0, 7)}: ${e.message}`); return; }
+        }
+        snaps.push({ src: kind, t: tk, sig });
+      });
+      await Promise.all(jobs);
+    }
+    snaps.sort((a, b) => a.t < b.t ? 1 : a.t > b.t ? -1 : 0);
+    return snaps;
+  }
+}
+function extLayer(stocks, live, archive, target, lam = 5) {
+  const keys = Object.keys(EXT_KEYS), daySig = {}, rows = [];
+  for (const st of stocks) { const o = st._oos || {}; (o.dates || []).forEach((d, i) => rows.push([d, st.code, o.up[i][0], o.up[i][1]])); }
+  for (const [c, lst] of Object.entries(live)) for (const [d, pu, yu] of lst) rows.push([d, c, pu, yu]);
+  const S = rows.map(([d, c, p, y]) => { if (!(d in daySig)) daySig[d] = extForDay(archive, d); const x = daySig[d][c] || {}; return [d, p, y, keys.map(k => x[k] || 0)]; });
+  const covered = Object.keys(daySig).filter(d => Object.keys(daySig[d]).length).sort();
+  const report = { days: covered.length, from: covered[0] || null, to: covered[covered.length - 1] || null, snapshots: archive.length, signals: [] };
+  const fit = (samples, idx) => {
+    let b = idx.map(() => 0);
+    for (let it = 0; it < 10; it++) {
+      const g = idx.map(() => 0), H = idx.map(() => idx.map(() => 0));
+      for (const [, p, y, x] of samples) {
+        let z = logit(p); idx.forEach((k, j) => z += b[j] * x[k]);
+        const q = sigmoid(z);
+        idx.forEach((ki, i) => { g[i] += (y - q) * x[ki]; idx.forEach((kj, j) => H[i][j] += q * (1 - q) * x[ki] * x[kj]); });
+      }
+      idx.forEach((_, i) => { g[i] -= lam * b[i]; H[i][i] += lam; });
+      const step = solve(H, g); b = b.map((v, i) => v + step[i]);
+      if (Math.max(0, ...step.map(Math.abs)) < 1e-7) break;
+    }
+    return b;
+  };
+  const brierWith = (samples, idx, b) => samples.reduce((a, [, p, y, x]) => { let z = logit(p); idx.forEach((k, j) => z += b[j] * x[k]); return a + (sigmoid(z) - y) ** 2; }, 0);
+  const dates = [...new Set(S.map(r => r[0]))].sort(), folds = [new Set(dates.filter((_, i) => i % 2 === 0)), new Set(dates.filter((_, i) => i % 2 === 1))];
+  const enabled = [];
+  keys.forEach((key, k) => {
+    const on = S.filter(r => r[3][k]), n = on.length;
+    const info = { key, name: EXT_KEYS[key], n, days: new Set(on.map(r => r[0])).size };
+    if (n) {
+      info.real = on.reduce((a, r) => a + r[2], 0) / n * 100; info.model = on.reduce((a, r) => a + r[1], 0) / n * 100;
+      const tr = {}; for (const [d, p, y] of on) { const t = tr[d] = tr[d] || [0, 0, 0]; t[0]++; t[1] += y; t[2] += p; }
+      info.trend = Object.keys(tr).sort().map(d => ({ date: d, n: tr[d][0], real: tr[d][1] / tr[d][0] * 100, model: tr[d][2] / tr[d][0] * 100 })).slice(-30);
+    }
+    if (n < EXT_MIN_EVENTS) { info.status = "기록 중"; info.beta = 0; report.signals.push(info); return; }
+    let before = 0, after = 0;
+    for (const f of [0, 1]) {
+      const trn = S.filter(r => folds[f].has(r[0])), te = S.filter(r => folds[1 - f].has(r[0]));
+      const b = fit(trn, [k]); before += brierWith(te, [k], [0]); after += brierWith(te, [k], b);
+    }
+    info.cvGain = before ? (1 - after / before) * 100 : 0;
+    if (info.cvGain >= EXT_MIN_GAIN) { enabled.push(k); info.status = "사용 중"; } else { info.status = "효과 없음 · 꺼짐"; info.beta = 0; }
+    report.signals.push(info);
+  });
+  const betas = {}; if (enabled.length) fit(S, enabled).forEach((v, i) => betas[enabled[i]] = v);
+  for (const info of report.signals) { const k = keys.indexOf(info.key); if (k in betas) info.beta = betas[k]; }
+  const today = extForDay(archive, target);
+  report.todayCount = Object.keys(today).length;
+  for (const st of stocks) {
+    const x = today[st.code] || {};
+    st.ext = Object.fromEntries(Object.entries(x).filter(([k]) => k in EXT_KEYS));
+    let adj = 0; for (const [k, v] of Object.entries(st.ext)) adj += (betas[keys.indexOf(k)] || 0) * v;
+    st.extAdj = 0;
+    if (adj) { const b0 = st.pUp; st.pUp = sigmoid(logit(st.pUp / 100) + adj) * 100; st.extAdj = st.pUp - b0; }
+  }
+  return report;
+}
+
 // ---------------------------------------------------------------- 시계열
 function bisectLeft(a, x) { let lo = 0, hi = a.length; while (lo < hi) { const m = (lo + hi) >> 1; if (a[m] < x) lo = m + 1; else hi = m; } return lo; }
 class Series {
@@ -262,7 +386,7 @@ const kstNow = () => { const d = new Date(Date.now() + 9 * 3600e3); return { y: 
 class Engine {
   constructor(src, opts = {}) {
     this.src = src; this.demo = !!opts.demo; this.logKey = opts.logKey || "uslink.log";
-    this.now = opts.now || kstNow; this.target = opts.target || null;
+    this.now = opts.now || kstNow; this.target = opts.target || null; this.ext = opts.ext || null;
   }
   loadLog() { try { return JSON.parse(localStorage.getItem(this.logKey)) || {}; } catch (e) { return {}; } }
   saveLog(log) { try { localStorage.setItem(this.logKey, JSON.stringify(log)); } catch (e) {} }
@@ -280,6 +404,10 @@ class Engine {
     for (const [c, n] of Object.entries(names || {})) if (n && !KR_NAME[c]) KR_NAME[c] = n;
     const [target, krOpen] = this.targetDay(now);
     this.src.errors = [];
+    let archive = [];
+    if (this.ext) { try { archive = await this.ext.archive(); } catch (e) { this.src.errors.push("외부 신호: " + e.message); } }
+    const extOnly = extCodes(archive).filter(c => !codes.includes(c));
+    codes = [...codes, ...extOnly];
     const [U, K] = await this.src.fetchAll([...Object.keys(US_TICKERS), ...Object.keys(MARKET)], codes, onProgress);
     const spx = U["^GSPC"];
     if (!spx || !Object.keys(K).length) return { ok: false, error: "미국 또는 한국 시세 기록을 받지 못했습니다.", errors: this.src.errors.slice(0, 20) };
@@ -316,6 +444,12 @@ class Engine {
     }
     const log = this.demo ? {} : this.loadLog();
     const calib = this.calibrate(stocks, log, K, target);
+    let ext = null;
+    if (archive.length) {
+      try { ext = extLayer(stocks, this.liveSamples(log, K, target), archive, target); ext.errors = (this.ext.errors || []).slice(0, 5); }
+      catch (e) { this.src.errors.push("외부 신호 계층: " + e.message); }
+    }
+    for (const st of stocks) if (extOnly.includes(st.code)) st.extOnly = true;
     stocks.sort((a, b) => b.pUp - a.pUp);
     stocks.forEach((s, i) => { s.rank = i + 1; delete s._oos; });
     const track = this.track(log, target, provisional, now, stocks, K);
@@ -328,7 +462,7 @@ class Engine {
       futures: Object.fromEntries(Object.entries(drift).map(([k, v]) => [k, { name: FUTURES[k], drift: v * 100 }])),
       market,
       usMovers: Object.keys(US_TICKERS).filter(s => lastUs[s]).map(s => ({ sym: s, name: US_TICKERS[s][0], themes: US_TICKERS[s][1], ...lastUs[s] })).sort((a, b) => b.ret - a.ret),
-      themes, stocks, track, calib, features: FEATURES, themeNames: THEMES, errors: this.src.errors.slice(0, 20), engineVersion: ENGINE_VERSION,
+      themes, stocks, track, calib, ext, extKeys: EXT_KEYS, features: FEATURES, themeNames: THEMES, errors: this.src.errors.slice(0, 20), engineVersion: ENGINE_VERSION,
       skipped: Object.entries(skipped).map(([c, r]) => ({ code: c, name: KR_NAME[c] || c, reason: r })),
     };
   }
@@ -497,6 +631,19 @@ class Engine {
     return [ser.c[d] > ser.c[pd] ? 1 : 0, ser.o[d] > ser.c[pd] ? 1 : 0];
   }
 
+  liveSamples(log, K, target) {
+    const out = {};
+    for (const [d, ent] of Object.entries(log)) {
+      if (d >= target) continue;
+      for (const [c, v] of Object.entries(ent.p || {})) {
+        if (v.length < 4) continue;
+        const o = this.outcome(K[c], d); if (!o) continue;
+        (out[c] = out[c] || []).push([d, v[2] / 100, o[0], v[3] / 100, o[1]]);
+      }
+    }
+    return out;
+  }
+
   calibrate(stocks, log, K, target) {
     const LIVE_W = 3, S = { up: [], gap: [] }, per = {}, daysUp = {};
     const add = (k, v) => { (per[k] = per[k] || []).push(v); };
@@ -597,6 +744,6 @@ class Engine {
   }
 }
 
-const api = { ENGINE_VERSION, Engine, WorkerSource, Series, yahooSeries, KR_UNIVERSE, US_TICKERS, MARKET, FUTURES, THEMES, FEATURES };
+const api = { ENGINE_VERSION, Engine, ExtSignals, extExtract, WorkerSource, Series, yahooSeries, KR_UNIVERSE, US_TICKERS, MARKET, FUTURES, THEMES, FEATURES };
 if (typeof module !== "undefined" && module.exports) module.exports = api; else root.USLink = api;
 })(typeof self !== "undefined" ? self : this);

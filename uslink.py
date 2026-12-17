@@ -97,7 +97,7 @@ def decay(n, hl):
 
 
 FEATURES = ["연동종목 합성", "미국 시장", "반도체지수", "VIX 변화", "원/달러", "자기 전일"]
-ENGINE_VERSION = 4   # static/uslink-engine.js 의 ENGINE_VERSION 과 맞출 것
+ENGINE_VERSION = 5   # static/uslink-engine.js 의 ENGINE_VERSION 과 맞출 것
 TEST_DAYS = 60
 MIN_ROWS = 160      # 이보다 짧으면 '신규 상장(신뢰도 낮음)' 모드: 축소 모형 + 대리 종목 혼합
 MIN_OWN = 40        # 이보다 짧으면 자체 모형 없이 대리 종목만
@@ -287,6 +287,214 @@ def reliability(samples, fn=lambda p: p, bins=(0, .35, .45, .5, .55, .65, 1.01))
             out.append({"lo": lo * 100, "hi": min(hi, 1) * 100, "n": len(sel),
                         "pred": sum(q * w for q, _, w in sel) / tw * 100, "real": sum(y * w for _, y, w in sel) / tw * 100})
     return out
+
+# ------------------------------------------------------------------ 외부 신호 (사용자의 다른 앱)
+# AI Trade Desk / 퀀텀의 신 이 GitHub Pages 에 매일 올리는 JSON 을 종목 신호로 쓴다.
+# 과거 시점 복원: 두 저장소의 커밋 기록에서 '그 시각에 공개돼 있던' 파일을 되살린다(커밋 시각 = 공개 시각).
+# 예측일 D 에는 D 09:00 KST 전에 커밋된 가장 최근 스냅숏(5일 이내)만 쓴다 → 미래 정보 누수 없음.
+EXT_SOURCES = [   # (키, 저장소, 경로, 라벨)
+    ("atd", "ai-trade-desk", "docs/data/latest.json"),
+    ("qg", "quantum-god", "docs/data/latest.json"),
+    ("hy", "quantum-god", "docs/data/hyean.json"),
+]
+EXT_KEYS = {
+    "atd_h5": "AI Trade Desk · 외국인 보유율 상위 그룹",
+    "atd_pick": "AI Trade Desk · 검증 통과 후보",
+    "qg_veto": "퀀텀의 신 · 악재 공시 거부 목록",
+    "qg_hyean": "퀀텀의 신 · 혜안 카드 점수",
+}
+EXT_MIN_EVENTS = 20     # 신호가 켜진 표본이 이보다 적으면 '기록 중'
+EXT_MAX_CODES = 80      # 신호에 나온 종목 중 계산에 함께 넣는 최대 수
+EXT_MIN_GAIN = 0.3      # 교차검증 Brier 개선이 이 % 이상일 때만 켠다 (잡음 신호가 우연히 켜지는 것 방지)
+
+
+def ext_extract(kind, d):
+    """원본 JSON → {종목코드: {신호키: 값}}"""
+    sig = {}
+    try:
+        if kind == "atd":
+            for p in ((d.get("h5") or {}).get("picks") or []):
+                sig.setdefault(str(p["code"]), {"_name": p.get("name")})["atd_h5"] = 1.0
+            for p in (d.get("picks") or []):
+                sig.setdefault(str(p["code"]), {"_name": p.get("name")})["atd_pick"] = 1.0
+        elif kind == "qg":
+            for c in (d.get("veto") or {}):
+                sig.setdefault(str(c), {})["qg_veto"] = 1.0
+        elif kind == "hy":
+            for c in (d.get("cards") or []):
+                sig.setdefault(str(c["code"]), {"_name": c.get("name")})["qg_hyean"] = float(c.get("score") or 0) / 10
+    except Exception:
+        pass
+    return sig
+
+
+def ext_for_day(archive, d):
+    """예측일 d(YYYYMMDD) 아침 9시 전에 공개된 최신 스냅숏을 소스별로 합친다"""
+    lim = d + "0900"
+    lo = (datetime.strptime(d, "%Y%m%d") - timedelta(days=5)).strftime("%Y%m%d") + "0900"
+    out, seen = {}, set()
+    for snap in archive:                        # 최신순
+        if snap["src"] in seen or not (lo <= snap["t"] < lim):
+            continue
+        seen.add(snap["src"])
+        for c, kv in snap["sig"].items():
+            out.setdefault(c, {}).update(kv)
+    return out
+
+
+class ExtSignals:
+    API = "https://api.github.com/repos/cncnature/{repo}/commits?path={path}&per_page=100"
+    RAW = "https://raw.githubusercontent.com/cncnature/{repo}/{sha}/{path}"
+
+    def __init__(self, http_get, cache_dir):
+        self.http_get = http_get
+        self.dir = cache_dir
+        os.makedirs(cache_dir, exist_ok=True)
+        self.errors = []
+
+    def archive(self):
+        snaps = []
+        for kind, repo, path in EXT_SOURCES:
+            try:
+                commits = self.http_get(self.API.format(repo=repo, path=path), timeout=10, cache_sec=1800)
+            except Exception as e:  # noqa
+                self.errors.append(f"{repo} 커밋 목록: {e}")
+                continue
+            for cm in commits[:60]:
+                sha = cm["sha"]
+                t = datetime.strptime(cm["commit"]["committer"]["date"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+                tk = t.astimezone(KST).strftime("%Y%m%d%H%M")
+                fp = os.path.join(self.dir, f"{kind}_{sha[:12]}.json")
+                try:
+                    with open(fp, encoding="utf-8") as f:
+                        sig = json.load(f)
+                except Exception:
+                    try:
+                        sig = ext_extract(kind, self.http_get(self.RAW.format(repo=repo, sha=sha, path=path), timeout=10, cache_sec=60))
+                        with open(fp, "w", encoding="utf-8") as f:
+                            json.dump(sig, f)
+                    except Exception as e:  # noqa
+                        self.errors.append(f"{repo}@{sha[:7]}: {e}")
+                        continue
+                snaps.append({"src": kind, "t": tk, "sig": sig})
+        snaps.sort(key=lambda x: x["t"], reverse=True)
+        return snaps
+
+
+def ext_codes(archive, limit=EXT_MAX_CODES):
+    seen = []
+    for snap in archive:
+        for c, kv in snap["sig"].items():
+            if kv.get("_name") and c not in KR_NAME:
+                KR_NAME[c] = kv["_name"]
+            if c not in seen and len(c) == 6 and c.isdigit():
+                seen.append(c)
+    return seen[:limit]
+
+
+def ext_layer(stocks, live, archive, target, lam=5.0):
+    """외부 신호 검증·적용 계층.
+    표본 = (종목, 날짜, 교정 전 확률 p, 실제 상승 y, 그날 아침 신호 x). 표본 외 예측(최근 60일) + 실전 사전예측.
+    모형 y ~ σ(logit p + Σ β_k x_k) — 우리 모형이 이미 아는 것 위에 신호가 '더' 알려주는지만 본다.
+    신호마다 날짜 2분할 교차검증으로 Brier 가 좋아질 때만 켠다(아니면 β=0, 자동 꺼짐)."""
+    keys = list(EXT_KEYS)
+    day_sig = {}
+    rows = []
+    for st in stocks:
+        o = st.get("_oos") or {}
+        for d, (p, y, _) in zip(o.get("dates", []), o.get("up", [])):
+            rows.append((d, st["code"], p, y))
+    for c, lst in live.items():
+        for d, pu, yu, _, _ in lst:
+            rows.append((d, c, pu, yu))
+    S = []
+    for d, c, p, y in rows:
+        if d not in day_sig:
+            day_sig[d] = ext_for_day(archive, d)
+        x = day_sig[d].get(c, {})
+        S.append((d, p, y, [x.get(k, 0.0) for k in keys]))
+    covered = sorted({d for d in day_sig if day_sig[d]})
+    report = {"days": len(covered), "from": covered[0] if covered else None, "to": covered[-1] if covered else None,
+              "snapshots": len(archive), "signals": []}
+
+    def fit(samples, idx):
+        b = [0.0] * len(idx)
+        for _ in range(10):
+            g = [0.0] * len(idx)
+            H = [[0.0] * len(idx) for _ in idx]
+            for _, p, y, x in samples:
+                z = logit(p) + sum(bj * x[k] for bj, k in zip(b, idx))
+                q = sigmoid(z)
+                for i, ki in enumerate(idx):
+                    g[i] += (y - q) * x[ki]
+                    for j, kj in enumerate(idx):
+                        H[i][j] += q * (1 - q) * x[ki] * x[kj]
+            for i in range(len(idx)):
+                g[i] -= lam * b[i]
+                H[i][i] += lam
+            step = solve(H, g)
+            b = [bi + si for bi, si in zip(b, step)]
+            if max((abs(v) for v in step), default=0) < 1e-7:
+                break
+        return b
+
+    def brier_with(samples, idx, b):
+        return sum((sigmoid(logit(p) + sum(bj * x[k] for bj, k in zip(b, idx))) - y) ** 2 for _, p, y, x in samples)
+
+    dates = sorted({r[0] for r in S})
+    folds = [set(dates[0::2]), set(dates[1::2])]
+    enabled = []
+    for k, key in enumerate(keys):
+        on = [r for r in S if r[3][k]]
+        n = len(on)
+        info = {"key": key, "name": EXT_KEYS[key], "n": n, "days": len({r[0] for r in on})}
+        if n:
+            info["real"] = sum(r[2] for r in on) / n * 100
+            info["model"] = sum(r[1] for r in on) / n * 100
+            trend = {}
+            for d, p, y, x in on:
+                t = trend.setdefault(d, [0, 0, 0.0])
+                t[0] += 1
+                t[1] += y
+                t[2] += p
+            info["trend"] = [{"date": d, "n": v[0], "real": v[1] / v[0] * 100, "model": v[2] / v[0] * 100} for d, v in sorted(trend.items())][-30:]
+        if n < EXT_MIN_EVENTS:
+            info["status"] = "기록 중"
+            info["beta"] = 0.0
+            report["signals"].append(info)
+            continue
+        before = after = 0.0
+        for f in (0, 1):
+            tr = [r for r in S if r[0] in folds[f]]
+            te = [r for r in S if r[0] in folds[1 - f]]
+            b = fit(tr, [k])
+            before += brier_with(te, [k], [0.0])
+            after += brier_with(te, [k], b)
+        info["cvGain"] = (1 - after / before) * 100 if before else 0.0
+        if info["cvGain"] >= EXT_MIN_GAIN:
+            enabled.append(k)
+            info["status"] = "사용 중"
+        else:
+            info["status"] = "효과 없음 · 꺼짐"
+            info["beta"] = 0.0
+        report["signals"].append(info)
+    betas = dict(zip(enabled, fit(S, enabled))) if enabled else {}
+    for info in report["signals"]:
+        k = keys.index(info["key"])
+        if k in betas:
+            info["beta"] = betas[k]
+    today = ext_for_day(archive, target)
+    report["todayCount"] = len(today)
+    for st in stocks:
+        x = today.get(st["code"], {})
+        st["ext"] = {k: v for k, v in x.items() if k in EXT_KEYS}
+        adj = sum(betas.get(keys.index(k), 0.0) * v for k, v in st["ext"].items())
+        st["extAdj"] = 0.0
+        if adj:
+            before_p = st["pUp"]
+            st["pUp"] = sigmoid(logit(st["pUp"] / 100) + adj) * 100
+            st["extAdj"] = st["pUp"] - before_p
+    return report
 
 
 # ------------------------------------------------------------------ 데이터 계층
@@ -487,9 +695,41 @@ class DemoSource(DataSource):
         return (0.0021 if sym == "ES=F" else 0.0034), None
 
 
+class DemoExt:
+    """데모용 외부 신호: atd_h5 = 효과 없는 고정 목록, qg_veto = 다음날 하락을 일부 맞히도록 심은 신호, qg_hyean = 잡음"""
+    def __init__(self, demo_src, seed=11):
+        self.src, self.seed, self.errors = demo_src, seed, []
+
+    def archive(self):
+        rnd = random.Random(self.seed)
+        codes = [c for c, _, _ in KR_UNIVERSE]
+        fixed = codes[:8]
+        snaps = []
+        kd = self.src.K[codes[0]].dates
+        for i in range(len(kd) - 70, len(kd) + 1):
+            d = kd[i] if i < len(kd) else None
+            if d is None:
+                continue
+            t = (datetime.strptime(d, "%Y%m%d") - timedelta(days=1)).strftime("%Y%m%d") + "2000"
+            veto, hy = {}, {}
+            for c in codes:
+                ser = self.src.K[c]
+                r = ser.ret(d)
+                if r is not None and ((r < -0.005 and rnd.random() < .5) or rnd.random() < .04):
+                    veto[c] = {"qg_veto": 1.0}
+            for c in rnd.sample(codes, 5):
+                hy[c] = {"qg_hyean": rnd.randint(5, 9) / 10}
+            snaps.append({"src": "atd", "t": t, "sig": {c: {"atd_h5": 1.0} for c in fixed}})
+            snaps.append({"src": "qg", "t": t, "sig": veto})
+            snaps.append({"src": "hy", "t": t, "sig": hy})
+        snaps.sort(key=lambda x: x["t"], reverse=True)
+        return snaps
+
+
 # ------------------------------------------------------------------ 엔진
 class Engine:
-    def __init__(self, src, data_dir, demo=False):
+    def __init__(self, src, data_dir, demo=False, ext=None):
+        self.ext = ext
         self.src = src
         self.data_dir = data_dir
         self.demo = demo
@@ -530,6 +770,14 @@ class Engine:
         now = kst_now()
         target, kr_open = self.target_day(now)
         us_syms = list(US_TICKERS) + list(MARKET)
+        archive = []
+        if self.ext:
+            try:
+                archive = self.ext.archive()
+            except Exception as e:  # noqa
+                self.src.errors.append(f"외부 신호: {e}")
+        ext_only = [c for c in ext_codes(archive) if c not in codes]
+        codes = list(codes) + ext_only
         U, K = self.src.fetch_all(us_syms, codes)
         spx = U.get("^GSPC")
         if not spx or not K:
@@ -597,6 +845,16 @@ class Engine:
                 skipped[st["code"]] = f"계산 오류: {e}"
         log = self._load_log()
         calib = self._calibrate(stocks, log, K, target)
+        ext = None
+        if archive:
+            try:
+                ext = ext_layer(stocks, self._live_samples(log, K, target), archive, target)
+                ext["errors"] = (self.ext.errors if self.ext else [])[:5]
+            except Exception as e:  # noqa
+                self.src.errors.append(f"외부 신호 계층: {e}")
+        for st in stocks:
+            if st["code"] in ext_only:
+                st["extOnly"] = True
         stocks.sort(key=lambda s: -s["pUp"])
         for i, s in enumerate(stocks):
             s["rank"] = i + 1
@@ -610,7 +868,7 @@ class Engine:
             "market": {s: dict(last_us[s], name=n) for s, n in MARKET.items() if s in last_us},
             "usMovers": sorted(({"sym": s, "name": US_TICKERS[s][0], "themes": US_TICKERS[s][1], **last_us[s]}
                                 for s in US_TICKERS if s in last_us), key=lambda x: -x["ret"]),
-            "themes": themes, "stocks": stocks, "track": track, "calib": calib,
+            "themes": themes, "stocks": stocks, "track": track, "calib": calib, "ext": ext, "extKeys": EXT_KEYS,
             "features": FEATURES, "themeNames": THEMES, "errors": self.src.errors[:20], "engineVersion": ENGINE_VERSION,
             "skipped": [{"code": c, "name": KR_NAME.get(c, c), "reason": r} for c, r in skipped.items()],
         }

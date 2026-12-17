@@ -339,7 +339,8 @@ _engines = {}
 def engine(demo):
     if demo not in _engines:
         src = uslink.DemoSource() if demo else uslink.DataSource(http_get, parse_bars, os.path.join(DATA, "cache"))
-        _engines[demo] = uslink.Engine(src, DATA, demo=demo)
+        ext = uslink.DemoExt(src) if demo else uslink.ExtSignals(http_get, os.path.join(DATA, "ext"))
+        _engines[demo] = uslink.Engine(src, DATA, demo=demo, ext=ext)
     return _engines[demo]
 
 

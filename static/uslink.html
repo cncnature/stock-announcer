@@ -128,7 +128,7 @@ svg text{font-family:var(--mono);font-size:10px;fill:var(--muted)}
 </main>
 <div class="tip" id="tip"></div>
 
-<script src="uslink-engine.js?v=4"></script>
+<script src="uslink-engine.js?v=5"></script>
 <script>
 "use strict";
 const $=s=>document.querySelector(s);
@@ -178,7 +178,7 @@ async function runBrowser(base, hs, force){
   const key="uslink.last:v"+USLink.ENGINE_VERSION+":"+hs.map(h=>h.code).join(",");
   for(const k of Object.keys(localStorage)) if(k.startsWith("uslink.last:")&&k!==key) localStorage.removeItem(k);   // 예전 버전 계산 결과 버림
   if(!force){ try{ const c=JSON.parse(localStorage.getItem(key)); if(c&&Date.now()-c.t<5*60e3&&c.d.engineVersion===USLink.ENGINE_VERSION) return c.d; }catch(e){} }
-  st.engine=new USLink.Engine(new USLink.WorkerSource(base));
+  st.engine=new USLink.Engine(new USLink.WorkerSource(base), {ext:new USLink.ExtSignals()});
   const names={}; hs.forEach(h=>names[h.code]=h.name);
   const codes=[...new Set([...hs.map(h=>h.code), ...USLink.KR_UNIVERSE.map(x=>x[0])])];
   const d=await st.engine.run(codes, names, (n,t)=>{ const m=$("#loadMsg"); if(m) m.textContent=`시세 받는 중 ${n}/${t} · 받은 뒤 휴대폰에서 직접 계산합니다`; });
@@ -265,6 +265,8 @@ function rows(d){
   let list=d.stocks;
   if(st.theme) list=list.filter(s=>s.themes.includes(st.theme));
   if(st.tab==="mine") list=list.filter(s=>d.mine.includes(s.code));
+  else if(st.tab==="ext") list=list.filter(s=>s.ext&&Object.keys(s.ext).length);
+  else list=list.filter(s=>!s.extOnly||d.mine.includes(s.code));   // 신호로만 편입된 종목은 '외부 신호' 탭에서
   if(st.tab==="down") list=[...list].sort((a,b)=>a.pUp-b.pUp);
   if(st.tab==="gap") list=[...list].sort((a,b)=>b.pGap-a.pGap);
   return list;
@@ -282,12 +284,12 @@ function skippedRows(d){
 
 function table(d){
   const list=rows(d), th=st.theme?d.themes.find(t=>t.key===st.theme):null;
-  const body=list.map(s=>{
+  const body=list.map((s,ix)=>{
     const dv=s.drivers[0]||{};
     const today=s.today?`<span class="num ${cls(s.today.ret)}">${f2(s.today.ret)}%</span>`:'<span class="dim">-</span>';
     return `<tr data-code="${s.code}" class="${st.sel===s.code?"sel":""}">
-      <td class="num muted">${s.rank}</td>
-      <td class="l nm"><b>${esc(s.name)}</b>${d.mine.includes(s.code)?'<span class="mine">내 종목</span>':""}${s.young?`<span class="newb" title="상장 ${s.young.n}거래일 · 신뢰도 낮음">신규</span>`:""}<small>${s.code} · ${s.themes.map(t=>d.themeNames[t]).join(", ")||"테마 미지정"}</small></td>
+      <td class="num muted">${ix+1}</td>
+      <td class="l nm"><b>${esc(s.name)}</b>${d.mine.includes(s.code)?'<span class="mine">내 종목</span>':""}${s.young?`<span class="newb" title="상장 ${s.young.n}거래일 · 신뢰도 낮음">신규</span>`:""}${extChips(s)}<small>${s.code} · ${s.themes.map(t=>d.themeNames[t]).join(", ")||"테마 미지정"}</small></td>
       <td>${pbar(s.pUp)}</td>
       <td class="num ${s.pGap>=50?"up":"down"}">${s.pGap.toFixed(0)}%</td>
       <td class="num ${cls(s.expRet)}">${f2(s.expRet)}%</td>
@@ -296,6 +298,7 @@ function table(d){
       <td class="num">${pct(s.oos.acc)}</td>
       <td>${today}</td></tr>`;}).join("");
   const tabs=[["all","상승 확률 순"],["gap","갭 상승 순"],["down","하락 주의"],["mine",`내 종목 ${d.mine.length}`]];
+  if(d.ext) tabs.push(["ext",`외부 신호 ${d.stocks.filter(s=>s.ext&&Object.keys(s.ext).length).length}`]);
   return `<div class="card"><div class="ch"><h2>오늘 오를 확률 순위</h2>
     <span class="sub">${list.length}종목${th?` · 테마: ${esc(th.name)} <a href="#" id="clrTheme">해제</a>`:""}</span><div class="spacer"></div>
     <div class="tabs">${tabs.map(([k,l])=>`<button class="btn ${st.tab===k?"on":""}" data-tab="${k}">${l}</button>`).join("")}</div></div>
@@ -345,6 +348,7 @@ function detail(d){
          <div class="num" style="font-size:12.5px;margin-top:3px">시가 갭↑ <b class="${s.pGap>=50?"up":"down"}">${s.pGap.toFixed(0)}%</b></div>
          <div class="num" style="font-size:12.5px">예상 갭 <b class="${cls(s.expGap)}">${f2(s.expGap)}%</b> · 종가 <b class="${cls(s.expRet)}">${f2(s.expRet)}%</b></div>
          <div class="dim" style="font-size:11px">${futNote}</div>
+         ${s.extAdj?`<div class="dim" style="font-size:11px">외부 신호 반영 <b class="${cls(s.extAdj)}">${f1(s.extAdj)}%p</b> ${extChips(s)}</div>`:""}
          ${s.pUpRaw!=null&&Math.abs(s.pUp-s.pUpRaw)>=0.5?`<div class="dim" style="font-size:11px">자기 교정: 모형 ${s.pUpRaw.toFixed(0)}% → <b style="color:var(--accent)">${s.pUp.toFixed(0)}%</b></div>`:""}</div></div>
        ${s.young?`<div class="box" style="border-color:rgba(245,159,69,.45);background:rgba(245,159,69,.07);padding:9px 10px">
          <div style="color:var(--warn);font-weight:700;font-size:12.5px">신규 상장 · 신뢰도 낮음</div>
@@ -375,6 +379,32 @@ function detail(d){
      </div>
      <div class="box" style="align-content:start;display:grid;gap:10px"><h4 id="pairTitle">산점도</h4><div id="pairChart" style="min-height:250px"></div><div id="rollChart"></div></div>
    </div></div>`;
+}
+
+// 외부 신호 칩 (AI Trade Desk · 퀀텀의 신)
+const EXT_SHORT={atd_h5:["외인보유↑","AI Trade Desk 외국인 보유율 상위 그룹"],atd_pick:["ATD후보","AI Trade Desk 검증 통과 후보"],qg_veto:["악재공시","퀀텀의 신 악재 공시 거부 목록"],qg_hyean:["혜안","퀀텀의 신 혜안 카드"]};
+function extChips(s){
+  if(!s.ext) return "";
+  return Object.keys(s.ext).map(k=>`<span class="newb" style="${k==="qg_veto"?"background:rgba(61,139,255,.15);color:var(--down)":"background:rgba(60,207,145,.13);color:var(--ok)"}" title="${EXT_SHORT[k]?.[1]||k}">${EXT_SHORT[k]?.[0]||k}</span>`).join("");
+}
+
+function extCard(d){
+  const x=d.ext; if(!x) return "";
+  const stCls=t=>t==="사용 중"?"tv-ok":"tv-no";
+  const spark=sg=>{ const T=sg.trend||[]; if(!T.length) return '<span class="dim">-</span>';
+    const W2=150,H2=34,mx=Math.max(20,...T.map(t=>Math.abs(t.real-t.model)));
+    const bw=W2/T.length;
+    return `<svg width="${W2}" height="${H2}">${T.map((t,i)=>{const v=t.real-t.model,h=Math.abs(v)/mx*(H2/2-1);
+      return `<rect x="${i*bw+0.5}" y="${v>=0?H2/2-h:H2/2}" width="${Math.max(1,bw-1.5)}" height="${Math.max(.5,h)}" rx="1" fill="${v>=0?"var(--up)":"var(--down)"}"><title>${dstr(t.date)} 신호 ${t.n}종목 · 실제 ${t.real.toFixed(0)}% / 모형 ${t.model.toFixed(0)}%</title></rect>`;}).join("")}<line x1="0" x2="${W2}" y1="${H2/2}" y2="${H2/2}" stroke="#2a3553"/></svg>`; };
+  const rowsH=x.signals.map(sg=>`<tr><td>${esc(sg.name)}</td><td><span class="tagv ${stCls(sg.status)}">${sg.status}</span></td>
+    <td class="num">${sg.n}<span class="dim"> (${sg.days}일)</span></td>
+    <td class="num">${sg.real==null?"-":sg.real.toFixed(0)+"%"}</td><td class="num">${sg.model==null?"-":sg.model.toFixed(0)+"%"}</td>
+    <td class="num ${cls((sg.real??0)-(sg.model??0))}">${sg.real==null?"-":f1(sg.real-sg.model)+"%p"}</td>
+    <td class="num">${sg.cvGain==null?"-":f2(sg.cvGain)+"%"}</td><td class="num">${f2(sg.beta||0)}</td><td>${spark(sg)}</td></tr>`).join("");
+  return `<div class="card"><div class="ch"><h2>외부 신호 검증</h2><span class="sub">AI Trade Desk · 퀀텀의 신이 그날 아침 9시 전에 공개한 신호만 사용 (GitHub 커밋 기록으로 과거 시점 복원)</span></div>
+   <div style="padding:0 14px 6px;font-size:12px" class="muted">스냅숏 ${x.snapshots}개 · 검증에 쓰인 날 ${x.days}일 (${dstr(x.from)}~${dstr(x.to)}) · 오늘 신호가 붙은 종목 ${x.todayCount}개${(x.errors||[]).length?` · <span style="color:var(--warn)">일부 기록 못 받음: ${esc(x.errors[0])}</span>`:""}</div>
+   <div class="tw" style="max-height:none"><table class="mini" style="margin:0 6px 10px;width:calc(100% - 12px)"><thead><tr><th>신호</th><th>상태</th><th>표본</th><th title="신호가 켜진 다음날 실제 종가 상승 비율">실제 상승</th><th title="같은 표본에서 우리 모형이 예상한 평균 확률">모형 예상</th><th>차이</th><th title="날짜 2분할 교차검증 Brier 개선 (0.3% 이상이면 사용)">교차검증</th><th title="확률(로짓)에 더하는 값. 음수면 확률을 낮춤">반영 β</th><th>일별 추이 (실제−모형)</th></tr></thead><tbody>${rowsH}</tbody></table></div>
+   <div class="dim" style="font-size:11.5px;padding:0 14px 12px">신호가 우리 모형이 이미 아는 것 위에 '더' 알려줄 때만 켭니다. 표본 ${20}개 미만은 '기록 중', 교차검증 개선이 0.3% 미만이면 자동으로 꺼집니다. 매 계산마다 다시 판정합니다.</div></div>`;
 }
 
 function calibCard(d){
@@ -436,7 +466,7 @@ function method(){
 
 function render(){
   const d=st.data; header(d);
-  $("#main").innerHTML = tape(d) + `<div class="grid3">${themes(d)}${table(d)}${mine(d)}</div>` + detail(d) + calibCard(d) + track(d) + method();
+  $("#main").innerHTML = tape(d) + `<div class="grid3">${themes(d)}${table(d)}${mine(d)}</div>` + detail(d) + calibCard(d) + extCard(d) + track(d) + method();
   bind(); pair(); relTip();
 }
 function relTip(){
