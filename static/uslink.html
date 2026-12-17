@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🌉</text></svg>">
+<title>오버나이트 링크 · 미국→한국 연동 상승확률</title>
+<meta name="claude:search" content="미국 증시 마감 후 미국 종목·테마·선물 등락을 바탕으로 한국 종목의 오늘 종가 상승 확률과 시가 갭 상승 확률, 상승 확률 순위를 보여주는 전문가용 다크 대시보드. 연동 종목 자동 발굴, 테마 연관 검증, 표본 외 적중률, 예측 성적표를 제공합니다.">
+<style>
+:root{
+  --bg:#080b12; --panel:#0f1420; --panel2:#151c2c; --line:#1f2840; --line2:#2a3553; --text:#e6ebf4; --muted:#8792aa; --dim:#5d6780;
+  --up:#ff4d5e; --up2:rgba(255,77,94,.14); --down:#3d8bff; --down2:rgba(61,139,255,.14); --flat:#9aa3b5;
+  --accent:#f5c451; --ok:#3ccf91; --warn:#f59f45; --radius:12px;
+  --mono: ui-monospace,"SF Mono","Cascadia Mono",Consolas,monospace;
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--text);font:13.5px/1.45 "Pretendard","Apple SD Gothic Neo","Malgun Gothic",system-ui,sans-serif}
+button{font:inherit;color:inherit}
+.num{font-family:var(--mono);font-variant-numeric:tabular-nums;letter-spacing:-.3px}
+.up{color:var(--up)}.down{color:var(--down)}.flat{color:var(--flat)}.muted{color:var(--muted)}.dim{color:var(--dim)}
+a{color:var(--accent)}
+header{position:sticky;top:0;z-index:5;background:rgba(8,11,18,.94);backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
+.bar{display:flex;align-items:center;gap:10px;padding:9px 18px;flex-wrap:wrap}
+.logo{display:flex;align-items:center;gap:9px;font-weight:800;font-size:15.5px;letter-spacing:-.3px}
+.logo i{width:28px;height:28px;border-radius:8px;background:linear-gradient(135deg,var(--accent),#ff7a45);display:grid;place-items:center;font-style:normal;color:#111;font-size:15px}
+.logo small{font-weight:500;color:var(--muted);font-size:11.5px;letter-spacing:.4px}
+.pill{padding:4px 10px;border-radius:99px;background:var(--panel2);border:1px solid var(--line);font-size:12px;white-space:nowrap}
+.pill.ok{border-color:rgba(60,207,145,.45);color:var(--ok)} .pill.warn{border-color:rgba(245,159,69,.5);color:var(--warn)} .pill.demo{border-color:rgba(245,196,81,.5);color:var(--accent)}
+.spacer{flex:1}
+.btn{border:1px solid var(--line2);background:var(--panel2);padding:6px 11px;border-radius:9px;cursor:pointer;white-space:nowrap;text-decoration:none;color:var(--text);font-size:12.5px}
+.btn:hover{border-color:#41507a}.btn.primary{background:var(--accent);border-color:var(--accent);color:#111;font-weight:700}
+.btn.on{border-color:var(--accent);color:var(--accent)}
+.disc{margin:0;padding:7px 18px;background:rgba(245,159,69,.08);border-bottom:1px solid rgba(245,159,69,.25);color:#f3c58f;font-size:12px}
+main{max-width:1900px;margin:0 auto;padding:14px 18px 40px;display:grid;gap:14px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);min-width:0}
+.ch{display:flex;align-items:center;gap:8px;padding:11px 14px 8px;flex-wrap:wrap}
+.ch h2{margin:0;font-size:14px;letter-spacing:-.2px}.ch .sub{color:var(--muted);font-size:11.5px}
+.tape{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:1px;background:var(--line);border-radius:var(--radius);overflow:hidden;border:1px solid var(--line)}
+.tape>div{background:var(--panel);padding:10px 13px}
+.tape .k{font-size:11.5px;color:var(--muted)} .tape .v{font-size:18px;font-weight:700;margin-top:1px}.tape .s{font-size:11px;color:var(--dim)}
+.grid3{display:grid;grid-template-columns:300px minmax(0,1fr) 330px;gap:14px;align-items:start}
+@media (max-width:1400px){.grid3{grid-template-columns:minmax(0,1fr) 330px}.grid3>.left{grid-column:1/-1}}
+@media (max-width:900px){.grid3{grid-template-columns:1fr}}
+/* 테마 히트맵 */
+.heat{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;padding:4px 12px 12px}
+.tile{border-radius:9px;padding:8px 9px;cursor:pointer;border:1px solid transparent;min-height:58px;position:relative;min-width:0;overflow:hidden}
+.tile:hover,.tile.sel{border-color:var(--accent)}
+.tile b{display:block;font-size:12.5px;color:#fff}.tile .r{font-size:15px;font-weight:800;color:#fff}
+.tile small{display:block;font-size:10.5px;color:rgba(255,255,255,.78);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.movers{padding:0 12px 12px}
+.movers div{display:flex;justify-content:space-between;padding:4px 2px;border-bottom:1px dashed var(--line);font-size:12px}
+/* 순위표 */
+.tabs{display:flex;gap:4px}.tabs .btn{padding:4px 10px}
+table{width:100%;border-collapse:collapse}
+th{font-size:11.5px;color:var(--muted);font-weight:500;text-align:right;padding:7px 7px;border-bottom:1px solid var(--line);white-space:nowrap;position:sticky;top:0;background:var(--panel)}
+th:first-child,td:first-child{text-align:center;padding-left:12px}
+th.l,td.l{text-align:left}
+td{padding:7px 7px;text-align:right;border-bottom:1px solid var(--line);white-space:nowrap;vertical-align:middle}
+tbody tr{cursor:pointer}tbody tr:hover{background:var(--panel2)}tbody tr.sel{background:rgba(245,196,81,.07);box-shadow:inset 3px 0 0 var(--accent)}
+.tw{max-height:640px;overflow:auto}
+.nm b{font-size:13.5px}.nm small{display:block;font-size:10.5px;color:var(--muted)}
+.mine{display:inline-block;font-size:9.5px;padding:0 5px;border-radius:4px;background:rgba(245,196,81,.15);color:var(--accent);margin-left:5px;vertical-align:2px}
+.pbar{display:flex;align-items:center;gap:7px;justify-content:flex-end}
+.pbar .t{width:84px;height:7px;border-radius:4px;background:var(--panel2);position:relative;overflow:hidden}
+.pbar .t i{position:absolute;top:0;bottom:0;border-radius:4px}
+.pbar .t:after{content:"";position:absolute;left:50%;top:-2px;bottom:-2px;width:1px;background:var(--line2)}
+.grade{display:inline-block;width:20px;height:20px;line-height:20px;border-radius:6px;text-align:center;font-weight:800;font-size:11.5px}
+.gA{background:rgba(60,207,145,.16);color:var(--ok)}.gB{background:rgba(245,196,81,.14);color:var(--accent)}.gC{background:var(--panel2);color:var(--dim)}
+.drv{font-size:11.5px}.drv span{margin-left:4px}
+/* 내 종목 */
+.my{display:grid;gap:8px;padding:2px 12px 12px}
+.mc{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:10px 11px;cursor:pointer;display:grid;grid-template-columns:62px 1fr;gap:10px;align-items:center}
+.mc:hover{border-color:var(--line2)}
+.mc .why{font-size:11.5px;color:var(--muted)}
+.empty{padding:18px 14px;color:var(--muted);font-size:12.5px}
+/* 상세 */
+.detail{display:grid;grid-template-columns:260px minmax(0,1fr) minmax(0,1fr);gap:14px;padding:4px 14px 14px}
+@media (max-width:1300px){.detail{grid-template-columns:1fr 1fr}}
+@media (max-width:800px){.detail{grid-template-columns:1fr}}
+.box{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:11px 12px;min-width:0}
+.box h4{margin:0 0 8px;font-size:12.5px;color:var(--muted);font-weight:600;display:flex;gap:6px;align-items:center}
+.kv{display:flex;justify-content:space-between;padding:3px 0;font-size:12.5px}
+.contrib .row{display:grid;grid-template-columns:96px 1fr 52px;gap:8px;align-items:center;font-size:12px;padding:3px 0}
+.contrib .tk{height:9px;position:relative;background:transparent}
+.contrib .tk:before{content:"";position:absolute;left:50%;top:-3px;bottom:-3px;width:1px;background:var(--line2)}
+.contrib .tk i{position:absolute;top:0;bottom:0;border-radius:3px}
+.mini th,.mini td{padding:5px 6px;font-size:12px}.mini th:first-child,.mini td:first-child{padding-left:4px;text-align:left}
+.mini tr.now td{background:rgba(245,196,81,.10);color:var(--accent)}
+.tagv{font-size:10.5px;padding:1px 6px;border-radius:5px;margin-left:4px}
+.tv-ok{background:rgba(60,207,145,.15);color:var(--ok)}.tv-no{background:rgba(245,159,69,.13);color:var(--warn)}
+svg text{font-family:var(--mono);font-size:10px;fill:var(--muted)}
+.tip{position:fixed;pointer-events:none;background:#0b1020;border:1px solid var(--line2);border-radius:8px;padding:6px 9px;font-size:12px;z-index:20;display:none;box-shadow:0 6px 20px rgba(0,0,0,.4)}
+.track{display:grid;grid-template-columns:repeat(4,minmax(0,1fr)) 2fr;gap:1px;background:var(--line);border-top:1px solid var(--line)}
+@media (max-width:1000px){.track{grid-template-columns:1fr 1fr}}
+.track>div{background:var(--panel);padding:11px 14px}
+.track .k{font-size:11.5px;color:var(--muted)}.track .v{font-size:19px;font-weight:700}
+.days{display:flex;gap:3px;align-items:flex-end;height:44px}
+.days i{flex:1;max-width:14px;border-radius:3px 3px 0 0;background:var(--line2)}
+.method{padding:4px 16px 14px;color:var(--muted);font-size:12.2px;columns:2 420px;column-gap:28px}
+.method p{margin:0 0 8px;break-inside:avoid}.method b{color:var(--text)}
+.loading{display:flex;align-items:center;gap:10px;padding:28px;justify-content:center;color:var(--muted)}
+.spin{width:18px;height:18px;border:2px solid var(--line2);border-top-color:var(--accent);border-radius:50%;animation:sp 1s linear infinite}@keyframes sp{to{transform:rotate(360deg)}}
+.err{margin:0;padding:12px 18px;background:rgba(255,77,94,.08);border:1px solid rgba(255,77,94,.3);border-radius:10px;color:#ffb3ba}
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <div class="logo"><i>🌉</i><div>오버나이트 링크<br><small>US → KR OVERNIGHT LINK</small></div></div>
+    <span class="pill" id="pSess">미국 세션 -</span>
+    <span class="pill" id="pTarget">예측 대상 -</span>
+    <span class="pill" id="pSrc">연결 중</span>
+    <span class="pill num muted" id="pGen">-</span>
+    <div class="spacer"></div>
+    <button class="btn" id="bDemo" title="가상 데이터로 전체 흐름 확인">데모 데이터</button>
+    <button class="btn" id="bSay" title="어젯밤 미국과 오늘 확률 상위·내 종목을 음성으로 듣기">🗣 아침 브리핑</button>
+    <button class="btn" id="bRefresh">↻ 다시 계산</button>
+    <a class="btn" href="index.html">🎙 주가 아나운서로</a>
+  </div>
+  <p class="disc">⚠ 이 화면의 확률·순위는 과거 미국-한국 일별 등락의 <b>통계적 관계로 계산한 참고치</b>이며 투자 권유나 수익 보장이 아닙니다. 실적·공시·수급 같은 개별 사건은 반영하지 않습니다. 투자 판단과 책임은 본인에게 있습니다.</p>
+</header>
+<main id="main">
+  <div class="loading"><div class="spin"></div>미국 종목 40여 개와 한국 종목의 2년치 일봉을 맞춰 계산하고 있습니다 (처음 한 번은 20~40초)…</div>
+</main>
+<div class="tip" id="tip"></div>
+
+<script>
+"use strict";
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const fx=(v,n)=>{ if(v==null||isNaN(v)) return "-"; const r=+v.toFixed(n); return (r>0?"+":"")+(r===0?0:r).toFixed(n); };
+const f1=v=>fx(v,1), f2=v=>fx(v,2);
+const cls=v=>v>0?"up":v<0?"down":"flat";
+const pct=v=>v==null?"-":v.toFixed(0)+"%";
+const dstr=d=>d?`${d.slice(4,6)}/${d.slice(6,8)}`:"-";
+const W=n=>n==null?"-":Math.round(n).toLocaleString("ko-KR");
+const LS_KEY="stockAnnouncer.v1";
+
+const st={data:null, sel:null, tab:"all", theme:null, demo:new URLSearchParams(location.search).get("demo")==="1", staticMode:false};
+
+function holdings(){
+  try{ const d=JSON.parse(localStorage.getItem(LS_KEY)); return (d&&d.holdings||[]).filter(h=>/^\d{6}$/.test(h.code)); }catch(e){ return []; }
+}
+
+async function load(force){
+  const hs=holdings();
+  const qs=new URLSearchParams({codes:hs.map(h=>h.code).join(","), names:hs.map(h=>`${h.code}:${(h.name||"").replace(/[,:]/g," ")}`).join(","), demo:st.demo?"1":"0", force:force?"1":"0"});
+  $("#bDemo").classList.toggle("on",st.demo);
+  if(force||!st.data) $("#main").innerHTML=`<div class="loading"><div class="spin"></div>${st.demo?"데모 데이터로 계산 중…":"미국 종목 40여 개와 한국 종목의 2년치 일봉을 맞춰 계산하고 있습니다 (처음 한 번은 20~40초)…"}</div>`;
+  let d=null;
+  try{
+    const r=await fetch("/api/uslink?"+qs, {cache:"no-store"});
+    d=await r.json();
+  }catch(e){
+    // 서버 없이 연 경우(GitHub Pages 등): 저장된 데모 스냅샷
+    try{ d=await (await fetch("uslink-demo.json")).json(); st.staticMode=true; st.demo=true; d.mine=d.mine||[]; }catch(e2){}
+  }
+  if(!d){ $("#main").innerHTML=`<p class="err">로컬 서버(server.py)에 연결하지 못했습니다. start.bat 으로 서버를 켠 뒤 http://localhost:8765/uslink.html 을 여세요.</p>`; return; }
+  if(!d.ok){
+    $("#main").innerHTML=`<p class="err">계산하지 못했습니다: ${esc(d.error)}<br><small>${esc((d.errors||[]).slice(0,5).join(" / "))}</small><br><br>
+      Yahoo Finance(미국 시세) 접속이 막혔거나 일시적으로 거절됐을 수 있습니다. 잠시 뒤 다시 시도하거나 <button class="btn" onclick="st.demo=true;load(true)">데모 데이터로 보기</button></p>`;
+    return;
+  }
+  st.data=d;
+  if(!st.sel||!d.stocks.find(s=>s.code===st.sel)) st.sel=(d.stocks.find(s=>d.mine.includes(s.code))||d.stocks[0]||{}).code;
+  render();
+}
+
+function header(d){
+  const s=$("#pSess");
+  s.textContent=`미국 ${dstr(d.usSession)} 세션 · ${d.provisional?"장중 잠정":"마감 확정"}`;
+  s.className="pill "+(d.provisional?"warn":"ok");
+  $("#pTarget").innerHTML=`예측 대상 <b class="num">${dstr(d.target)}</b> 한국장${d.krOpen?" · 장중(실제 등락 비교)":""}`;
+  const p=$("#pSrc");
+  p.textContent=d.demo?(st.staticMode?"데모 스냅샷 (서버 없음)":"데모 데이터 (가상)"):"실데이터 · Yahoo + 네이버";
+  p.className="pill "+(d.demo?"demo":"ok");
+  $("#pGen").textContent=`${d.generatedAt} · ${d.elapsed}s`;
+}
+
+function tape(d){
+  const items=[];
+  for(const k of ["^GSPC","^IXIC","^SOX","^VIX","KRW=X"]){ const m=d.market[k]; if(m) items.push([m.name, m.ret, `${dstr(m.date)} 종가 기준`]); }
+  for(const [k,f] of Object.entries(d.futures||{})) items.push([f.name, f.drift, "미국 마감 이후 변화"]);
+  return `<div class="tape">${items.map(([k,v,s])=>`<div><div class="k">${esc(k)}</div><div class="v num ${k==="VIX"||k==="원/달러"?"":cls(v)}">${f2(v)}%</div><div class="s">${s}</div></div>`).join("")}</div>`;
+}
+
+// 발산형 색: 하락 파랑 ↔ 0 회색 ↔ 상승 빨강 (한국 관례)
+function heatColor(v){
+  const t=Math.max(-1,Math.min(1,v/3));
+  const g=[60,66,84], u=[214,58,76], dn=[46,104,214];
+  const c=t>=0?u:dn, a=Math.abs(t);
+  return `rgb(${g.map((x,i)=>Math.round(x+(c[i]-x)*a)).join(",")})`;
+}
+
+function themes(d){
+  const tiles=d.themes.map(t=>`<div class="tile ${st.theme===t.key?"sel":""}" data-theme="${t.key}" style="background:${heatColor(t.ret)}">
+     <b>${esc(t.name)}</b><span class="r num">${f2(t.ret)}%</span><small>${t.members.slice(0,3).map(m=>`${esc(m.name)} ${f1(m.ret)}`).join(" · ")}</small></div>`).join("");
+  const mv=d.usMovers, top=[...mv.slice(0,5),...mv.slice(-4)];
+  return `<div class="card left"><div class="ch"><h2>어젯밤 미국 테마</h2><span class="sub">클릭하면 연관 한국 종목만</span></div>
+    <div class="heat">${tiles}</div>
+    <div class="ch" style="padding-top:2px"><h2 style="font-size:13px">미국 종목 상·하위</h2></div>
+    <div class="movers">${top.map((m,i)=>`${i===5?'<div style="border:none;justify-content:center;color:var(--dim)">⋯</div>':""}<div><span>${esc(m.name)} <span class="dim">${esc(m.sym)}</span></span><b class="num ${cls(m.ret)}">${f2(m.ret)}%</b></div>`).join("")}</div></div>`;
+}
+
+function pbar(p){
+  const w=Math.abs(p-50), left=p>=50?50:p;
+  return `<div class="pbar"><b class="num ${p>=50?"up":"down"}">${p.toFixed(0)}%</b><div class="t"><i style="left:${left}%;width:${w}%;background:${p>=50?"var(--up)":"var(--down)"}"></i></div></div>`;
+}
+
+function rows(d){
+  let list=d.stocks;
+  if(st.theme) list=list.filter(s=>s.themes.includes(st.theme));
+  if(st.tab==="mine") list=list.filter(s=>d.mine.includes(s.code));
+  if(st.tab==="down") list=[...list].sort((a,b)=>a.pUp-b.pUp);
+  if(st.tab==="gap") list=[...list].sort((a,b)=>b.pGap-a.pGap);
+  return list;
+}
+
+function table(d){
+  const list=rows(d), th=st.theme?d.themes.find(t=>t.key===st.theme):null;
+  const body=list.map(s=>{
+    const dv=s.drivers[0]||{};
+    const today=s.today?`<span class="num ${cls(s.today.ret)}">${f2(s.today.ret)}%</span>`:'<span class="dim">-</span>';
+    return `<tr data-code="${s.code}" class="${st.sel===s.code?"sel":""}">
+      <td class="num muted">${s.rank}</td>
+      <td class="l nm"><b>${esc(s.name)}</b>${d.mine.includes(s.code)?'<span class="mine">내 종목</span>':""}<small>${s.code} · ${s.themes.map(t=>d.themeNames[t]).join(", ")||"테마 미지정"}</small></td>
+      <td>${pbar(s.pUp)}</td>
+      <td class="num ${s.pGap>=50?"up":"down"}">${s.pGap.toFixed(0)}%</td>
+      <td class="num ${cls(s.expRet)}">${f2(s.expRet)}%</td>
+      <td class="l drv">${s.drivers.slice(0,2).map(x=>`${esc(x.name)}<span class="num ${cls(x.ret)}">${f1(x.ret)}</span>`).join(" · ")}</td>
+      <td><span class="grade g${s.grade}" title="표본 외 검증 등급">${s.grade}</span></td>
+      <td class="num">${pct(s.oos.acc)}</td>
+      <td>${today}</td></tr>`;}).join("");
+  const tabs=[["all","상승 확률 순"],["gap","갭 상승 순"],["down","하락 주의"],["mine",`내 종목 ${d.mine.length}`]];
+  return `<div class="card"><div class="ch"><h2>오늘 오를 확률 순위</h2>
+    <span class="sub">${list.length}종목${th?` · 테마: ${esc(th.name)} <a href="#" id="clrTheme">해제</a>`:""}</span><div class="spacer"></div>
+    <div class="tabs">${tabs.map(([k,l])=>`<button class="btn ${st.tab===k?"on":""}" data-tab="${k}">${l}</button>`).join("")}</div></div>
+    <div class="tw"><table><thead><tr><th>#</th><th class="l">종목</th><th title="오늘 종가가 전일 종가보다 높을 확률">종가↑ 확률</th><th title="시가가 전일 종가보다 높게 시작할 확률">갭↑</th><th title="선형 모형의 기대 등락률">예상</th><th class="l">핵심 연동 미국 종목 (어젯밤 %)</th><th title="최근 60거래일 표본 외 검증 등급">등급</th><th title="최근 60거래일 표본 외 방향 적중률">검증 적중</th><th>오늘 실제</th></tr></thead>
+    <tbody>${body||`<tr><td colspan="9" class="empty">${st.tab==="mine"?"주가 아나운서에 등록한 종목이 없습니다. 메인 화면에서 종목을 추가하면 여기 함께 계산됩니다.":"해당 종목이 없습니다."}</td></tr>`}</tbody></table></div></div>`;
+}
+
+function gauge(p,size=62){
+  const r=size/2-6, c=2*Math.PI*r, a=p/100;
+  return `<svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}"><circle cx="${size/2}" cy="${size/2}" r="${r}" fill="none" stroke="#232c45" stroke-width="6"/>
+   <circle cx="${size/2}" cy="${size/2}" r="${r}" fill="none" stroke="${p>=50?"var(--up)":"var(--down)"}" stroke-width="6" stroke-linecap="round" stroke-dasharray="${c*a} ${c}" transform="rotate(-90 ${size/2} ${size/2})"/>
+   <text x="50%" y="54%" text-anchor="middle" style="font-size:${size/4.2}px;font-weight:700;fill:#e6ebf4">${p.toFixed(0)}%</text></svg>`;
+}
+
+function mine(d){
+  const list=d.stocks.filter(s=>d.mine.includes(s.code));
+  const cards=list.map(s=>{
+    const top=[...s.contrib].sort((a,b)=>Math.abs(b.z)-Math.abs(a.z))[0];
+    return `<div class="mc" data-code="${s.code}">${gauge(s.pUp)}<div><b>${esc(s.name)}</b> <span class="muted num">#${s.rank}</span>
+      <div class="why">갭↑ ${s.pGap.toFixed(0)}% · 예상 <span class="${cls(s.expRet)}">${f2(s.expRet)}%</span> · 등급 ${s.grade}</div>
+      <div class="why">가장 큰 이유: ${esc(top.f)} (${top.z>0?"올림":"내림"})</div></div></div>`;}).join("");
+  return `<div class="card"><div class="ch"><h2>내 종목</h2><span class="sub">주가 아나운서 보유 목록</span></div>
+    <div class="my">${cards||'<div class="empty">주가 아나운서(메인 화면)에 종목을 추가하면 여기서 오늘 상승 확률을 바로 볼 수 있습니다. 같은 브라우저 주소(localhost:8765)에서 열어야 목록이 이어집니다.</div>'}</div></div>`;
+}
+
+function detail(d){
+  const s=d.stocks.find(x=>x.code===st.sel); if(!s) return "";
+  const maxz=Math.max(.5,...s.contrib.map(c=>Math.abs(c.z)));
+  const contrib=s.contrib.map(c=>{const w=Math.abs(c.z)/maxz*50;
+    return `<div class="row"><span>${esc(c.f)}</span><div class="tk"><i style="${c.z>=0?`left:50%`:`left:${50-w}%`};width:${w}%;background:${c.z>=0?"var(--up)":"var(--down)"}"></i></div><span class="num ${cls(c.z)}" style="text-align:right">${f2(c.z)}</span></div>`;}).join("");
+  const drv=s.drivers.map(x=>`<tr data-pair="${x.sym}" style="cursor:pointer"><td>${esc(x.name)} <span class="dim">${x.sym}</span></td><td class="num">${x.corr.toFixed(2)}</td><td class="num">${x.beta.toFixed(2)}</td><td class="num">${x.t.toFixed(1)}</td><td>${x.stable?'<span class="tagv tv-ok">안정</span>':'<span class="tagv tv-no">불안정</span>'}</td><td class="num ${cls(x.ret)}">${f2(x.ret)}%</td></tr>`).join("");
+  const checks=s.themeChecks.map(x=>{const ok=Math.abs(x.t)>2&&x.corr>0;
+    return `<div class="kv"><span>${esc(x.name)} <span class="dim">${x.sym}</span></span><span><span class="num">r ${x.corr.toFixed(2)}</span><span class="tagv ${ok?"tv-ok":"tv-no"}">${ok?"숫자로 확인됨":"테마만, 통계 약함"}</span></span></div>`;}).join("")||'<div class="muted" style="font-size:12px">이 종목은 테마 사전 연결이 없어 통계로만 연동 종목을 골랐습니다.</div>';
+  const top=s.drivers[0];
+  const nowB=s.condNow==null?null:s.cond.find(c=>s.condNow>=c.lo&&s.condNow<c.hi);
+  const lbl=c=>c.lo<=-99?`${c.hi}% 미만`:c.hi>=99?`${c.lo}% 이상`:`${c.lo}~${c.hi}%`;
+  const cond=s.cond.map(c=>`<tr class="${nowB===c?"now":""}"><td>${lbl(c)}${nowB===c?" ◀ 어젯밤":""}</td><td class="num">${c.n}</td><td class="num">${c.pGap.toFixed(0)}%</td><td class="num">${c.pUp.toFixed(0)}%</td><td class="num ${cls(c.avg)}">${f2(c.avg)}%</td></tr>`).join("");
+  const o=s.oos, it=s.intraday;
+  const futNote=Math.abs(s.pUp-s.pUpNoFut)>=0.5?`선물 보정 ${f1(s.pUp-s.pUpNoFut)}%p 반영`:"선물 보정 영향 미미";
+  return `<div class="card" id="detailCard"><div class="ch"><h2>${esc(s.name)} <span class="muted num" style="font-weight:500">${s.code}</span></h2>
+     <span class="sub">${s.n}거래일 학습 · 전일 종가 ${W(s.lastClose)}원</span><div class="spacer"></div>
+     <a class="btn" target="_blank" rel="noopener" href="https://finance.naver.com/item/main.naver?code=${s.code}">네이버 증권 ↗</a></div>
+   <div class="detail">
+     <div class="box" style="display:grid;gap:10px;align-content:start">
+       <div style="display:flex;gap:12px;align-items:center">${gauge(s.pUp,92)}<div><div class="muted" style="font-size:12px">오늘 종가 상승 확률</div>
+         <div class="num" style="font-size:12.5px;margin-top:3px">시가 갭↑ <b class="${s.pGap>=50?"up":"down"}">${s.pGap.toFixed(0)}%</b></div>
+         <div class="num" style="font-size:12.5px">예상 갭 <b class="${cls(s.expGap)}">${f2(s.expGap)}%</b> · 종가 <b class="${cls(s.expRet)}">${f2(s.expRet)}%</b></div>
+         <div class="dim" style="font-size:11px">${futNote}</div></div></div>
+       <div><h4>왜 이 확률인가 <span class="dim" style="font-weight:400">(로지스틱 기여도, +는 올림)</span></h4><div class="contrib">${contrib}</div></div>
+       <div><h4>표본 외 검증 <span class="grade g${s.grade}">${s.grade}</span></h4>
+         <div class="kv"><span>방향 적중률 (최근 ${o.n}일)</span><b class="num">${pct(o.acc)}</b></div>
+         <div class="kv"><span>찍기 기준선 (다수 방향)</span><span class="num">${pct(o.naive)}</span></div>
+         <div class="kv"><span>확신 구간(≥60%/≤40%) 적중</span><span class="num">${o.hiAcc==null?"-":pct(o.hiAcc)} <span class="dim">(${o.hiN}회)</span></span></div>
+         <div class="kv"><span>Brier 개선도(skill)</span><span class="num ${cls(o.skill)}">${f1(o.skill)}%</span></div>
+         <div class="kv"><span>갭 방향 적중률</span><span class="num">${pct(o.gapAcc)}</span></div></div>
+     </div>
+     <div class="box" style="display:grid;gap:12px;align-content:start">
+       <div><h4>연동 미국 종목 (자동 발굴)</h4>
+       <table class="mini"><thead><tr><th>미국 종목</th><th>상관</th><th>베타</th><th>t</th><th>안정성</th><th>어젯밤</th></tr></thead><tbody>${drv}</tbody></table>
+       <div class="dim" style="font-size:11px;margin-top:4px">행을 누르면 오른쪽 산점도가 그 종목으로 바뀝니다. |t|&gt;2 면 우연일 가능성이 낮다는 뜻입니다.</div></div>
+       <div><h4>${esc(top.name)} 어젯밤 등락 구간별 다음날 ${esc(s.name)}</h4>
+       <table class="mini"><thead><tr><th>${esc(top.name)} 등락</th><th>일수</th><th>갭↑</th><th>종가↑</th><th>평균</th></tr></thead><tbody>${cond}</tbody></table></div>
+       <div><h4>테마 연관 검증</h4>${checks}</div>
+       <div><h4>갭 상승일 장중 흐름</h4><div class="kv"><span>시가 +0.5% 이상 출발 ${it.n}일 중 시가보다 낮게 끝난 비율</span><b class="num">${pct(it.fadePct)}</b></div>
+         <div class="kv"><span>시가→종가 평균</span><span class="num ${cls(it.avg)}">${f2(it.avg)}%</span></div>
+         <div class="dim" style="font-size:11px">${it.fadePct>55?"갭 상승 뒤 밀리는 경향이 있어 시초가 추격 매수는 불리했습니다.":it.fadePct!=null&&it.fadePct<45?"갭 상승 뒤에도 장중 더 오른 날이 많았습니다.":"갭 이후 장중 방향은 반반이었습니다."}</div></div>
+     </div>
+     <div class="box" style="align-content:start;display:grid;gap:10px"><h4 id="pairTitle">산점도</h4><div id="pairChart" style="min-height:250px"></div><div id="rollChart"></div></div>
+   </div></div>`;
+}
+
+function track(d){
+  const t=d.track||{};
+  const bars=(t.days||[]).map(x=>`<i title="${dstr(x.date)} 적중 ${x.acc.toFixed(0)}% (${x.n}종목)" style="height:${Math.max(4,x.acc*.44)}px;background:${x.acc>=50?"var(--up)":"var(--down)"}"></i>`).join("");
+  return `<div class="card"><div class="ch"><h2>예측 성적표</h2><span class="sub">장 시작 전에 저장한 예측을 실제 결과로 채점 (data/uslink_log.json)</span></div>
+   <div class="track"><div><div class="k">채점된 예측</div><div class="v num">${t.n||0}</div><div class="dim" style="font-size:11px">저장된 날 ${t.logged||0}일</div></div>
+   <div><div class="k">종가 방향 적중</div><div class="v num">${t.acc==null?"-":pct(t.acc)}</div></div>
+   <div><div class="k">갭 방향 적중</div><div class="v num">${t.gapAcc==null?"-":pct(t.gapAcc)}</div></div>
+   <div><div class="k">상위 3종목 실제 상승 비율</div><div class="v num">${t.top3Up==null?"-":pct(t.top3Up)}</div></div>
+   <div><div class="k">최근 일별 적중률</div><div class="days">${bars||'<span class="dim" style="font-size:12px">아침 9시 전에 한 번 열어 두면 그날부터 쌓입니다.</span>'}</div></div></div></div>`;
+}
+
+function method(){
+  return `<div class="card"><div class="ch"><h2>계산 방법과 근거</h2></div><div class="method">
+   <p><b>1. 시간 맞추기.</b> 한국 거래일 D의 등락은 D 전에 끝난 가장 최근 미국 정규장과 짝을 짓습니다(미국 마감 06:00 KST, 서머타임 05:00). 미국 휴장으로 같은 세션이 두 번 쓰이는 날은 학습에서 뺍니다.</p>
+   <p><b>2. 연동 종목 자동 발굴.</b> 한국 종목마다 미국 종목·ETF 40개와의 '다음날' 수익률 상관, 베타, t값을 구하고, 기간을 반으로 나눠도 방향이 같은지(안정성)를 봅니다. 테마상 연결은 가점만 주고 숫자가 약하면 '테마만, 통계 약함'으로 표시합니다.</p>
+   <p><b>3. 확률.</b> 연동 종목 합성신호·미국 시장·반도체지수·VIX 변화·원/달러·자기 전일 수익률 6개로 L2 로지스틱 회귀를 학습해 P(종가↑), P(갭↑)를 냅니다. 미국 마감 뒤 S&amp;P500·나스닥100 선물이 움직였으면 그만큼 시장 특징에 더합니다.</p>
+   <p><b>4. 정직한 검증.</b> 최근 60거래일은 종목 선택과 학습 모두에서 빼고 채점합니다. 등급 A는 Brier 개선 4% 이상이면서 적중률 56% 이상, B는 개선 1% 이상, C는 기준선과 비슷함을 뜻합니다. 실제 시장에서는 50%대 중반이면 의미 있는 수준이고, 70%를 넘는 숫자는 의심해야 합니다.</p>
+   <p><b>근거 문헌.</b> 신인석·함상문(2002), 「한·미간 주가변동의 상관관계 연구」, KDI 정책연구 24(2): 전날 미국 수익률이 한국 일간 수익률 예측에 유효. Rapach, Strauss &amp; Zhou(2013), <i>Journal of Finance</i> 68(4): 미국 수익률이 해외 시장 수익률을 선행. Cohen &amp; Frazzini(2008), <i>Journal of Finance</i> 63(4): 경제적으로 연결된 기업 사이의 수익률 선행. 자세한 내용은 함께 제공한 발명 설명서를 참고하세요.</p>
+   <p><b>데이터.</b> 미국·선물·환율: Yahoo Finance 차트(비공식), 한국 일봉: 네이버 증권(비공식). 두 경로 모두 형식이 바뀌면 멈출 수 있습니다. 결과는 5분, 원자료는 10분 동안 data/ 폴더에 캐시합니다.</p>
+  </div></div>`;
+}
+
+function render(){
+  const d=st.data; header(d);
+  $("#main").innerHTML = tape(d) + `<div class="grid3">${themes(d)}${table(d)}${mine(d)}</div>` + detail(d) + track(d) + method();
+  bind(); pair();
+}
+
+function bind(){
+  document.querySelectorAll("[data-theme]").forEach(e=>e.onclick=()=>{ st.theme=st.theme===e.dataset.theme?null:e.dataset.theme; render(); });
+  document.querySelectorAll("[data-tab]").forEach(e=>e.onclick=()=>{ st.tab=e.dataset.tab; render(); });
+  document.querySelectorAll("tr[data-code],.mc[data-code]").forEach(e=>e.onclick=()=>{ st.sel=e.dataset.code; st.pairSym=null; render(); $("#detailCard").scrollIntoView({behavior:"smooth",block:"start"}); });
+  document.querySelectorAll("tr[data-pair]").forEach(e=>e.onclick=()=>{ st.pairSym=e.dataset.pair; pair(); });
+  const c=$("#clrTheme"); if(c) c.onclick=e=>{e.preventDefault(); st.theme=null; render();};
+}
+
+// ---- 산점도 + 60일 이동 상관 (SVG, 마우스 오버 툴팁)
+const tip=$("#tip");
+function showTip(e,html){ tip.innerHTML=html; tip.style.display="block"; tip.style.left=(e.clientX+14)+"px"; tip.style.top=(e.clientY+12)+"px"; }
+function hideTip(){ tip.style.display="none"; }
+
+async function pair(){
+  const s=st.data.stocks.find(x=>x.code===st.sel); if(!s) return;
+  const sym=st.pairSym||s.drivers[0].sym, box=$("#pairChart"); if(!box) return;
+  $("#pairTitle").textContent=`산점도: ${s.drivers.find(x=>x.sym===sym)?.name||sym} 어젯밤 → ${s.name} 다음날`;
+  if(st.staticMode){ box.innerHTML='<div class="empty">서버 없이 연 데모 스냅샷에서는 산점도를 그리지 않습니다.</div>'; return; }
+  box.innerHTML='<div class="loading"><div class="spin"></div></div>';
+  let p; try{ p=await (await fetch(`/api/uslink/pair?kr=${s.code}&us=${encodeURIComponent(sym)}&demo=${st.demo?1:0}`)).json(); }catch(e){}
+  if(!p||!p.ok){ box.innerHTML='<div class="empty">산점도 데이터를 받지 못했습니다.</div>'; return; }
+  const Wd=box.clientWidth||420, H=250, m={l:38,r:10,t:10,b:26};
+  const xs=p.points.map(q=>q[0]), ys=p.points.map(q=>q[1]);
+  const lim=a=>{ const v=[...a].map(Math.abs).sort((x,y)=>x-y); return Math.max(2,v[Math.floor(v.length*.98)]||2); };
+  const X=lim(xs), Y=lim(ys);
+  const sx=v=>m.l+(Math.max(-X,Math.min(X,v))+X)/(2*X)*(Wd-m.l-m.r), sy=v=>m.t+(1-(Math.max(-Y,Math.min(Y,v))+Y)/(2*Y))*(H-m.t-m.b);
+  const last=p.points.length-1, cur=s.drivers.find(x=>x.sym===sym)?.ret;
+  let g=`<svg width="${Wd}" height="${H}">`;
+  for(const v of [-X/2,0,X/2]) g+=`<line x1="${sx(v)}" x2="${sx(v)}" y1="${m.t}" y2="${H-m.b}" stroke="${v?"#1a2236":"#2a3553"}"/><text x="${sx(v)}" y="${H-8}" text-anchor="middle">${v.toFixed(1)}%</text>`;
+  for(const v of [-Y/2,0,Y/2]) g+=`<line x1="${m.l}" x2="${Wd-m.r}" y1="${sy(v)}" y2="${sy(v)}" stroke="${v?"#1a2236":"#2a3553"}"/><text x="${m.l-5}" y="${sy(v)+3}" text-anchor="end">${v.toFixed(1)}</text>`;
+  // 회귀선
+  g+=`<line x1="${sx(-X)}" y1="${sy(-X*p.beta)}" x2="${sx(X)}" y2="${sy(X*p.beta)}" stroke="var(--accent)" stroke-width="2" stroke-dasharray="5 4"/>`;
+  p.points.forEach((q,i)=>{ g+=`<circle cx="${sx(q[0])}" cy="${sy(q[1])}" r="${i===last?5:3}" fill="${q[1]>=0?"var(--up)":"var(--down)"}" fill-opacity="${i===last?1:.45}" stroke="${i===last?"#fff":"none"}" data-i="${i}"/>`; });
+  if(cur!=null) g+=`<line x1="${sx(cur)}" x2="${sx(cur)}" y1="${m.t}" y2="${H-m.b}" stroke="var(--accent)" stroke-width="2"/><text x="${sx(cur)+4}" y="${m.t+10}" style="fill:var(--accent)">어젯밤 ${f1(cur)}%</text>`;
+  g+=`</svg><div class="dim" style="font-size:11px">가로: 미국 종목 등락 · 세로: 다음 한국 거래일 종가 등락 · 상관 <b class="num">${p.corr.toFixed(2)}</b>, 베타 <b class="num">${p.beta.toFixed(2)}</b>, 갭 상관 <b class="num">${p.gapCorr.toFixed(2)}</b> (${p.n}일)</div>`;
+  box.innerHTML=g;
+  box.querySelectorAll("circle[data-i]").forEach(c=>{ const q=p.points[+c.dataset.i];
+    c.onmousemove=e=>showTip(e,`<b>${dstr(q[3])}</b> 한국<br>${esc(p.usName)} <span class="${cls(q[0])}">${f2(q[0])}%</span><br>${esc(p.name)} 갭 <span class="${cls(q[2])}">${f2(q[2])}%</span> · 종가 <span class="${cls(q[1])}">${f2(q[1])}%</span>`);
+    c.onmouseleave=hideTip; });
+  // 이동 상관
+  const R=p.rolling, rb=$("#rollChart"); if(!R.length){ rb.innerHTML=""; return; }
+  const h=96, sxr=i=>m.l+i/(R.length-1||1)*(Wd-m.l-m.r), syr=v=>8+(1-(v+1)/2)*(h-24);
+  let r=`<div class="muted" style="font-size:12px;margin-bottom:2px">60거래일 이동 상관 (관계가 유지되는지)</div><svg width="${Wd}" height="${h}" id="rsvg">`;
+  for(const v of [-.5,0,.5]) r+=`<line x1="${m.l}" x2="${Wd-m.r}" y1="${syr(v)}" y2="${syr(v)}" stroke="${v?"#1a2236":"#2a3553"}"/><text x="${m.l-5}" y="${syr(v)+3}" text-anchor="end">${v}</text>`;
+  r+=`<path d="${R.map((q,i)=>(i?"L":"M")+sxr(i).toFixed(1)+","+syr(q[1]).toFixed(1)).join("")}" fill="none" stroke="var(--accent)" stroke-width="2"/>`;
+  r+=`<text x="${m.l}" y="${h-3}">${dstr(R[0][0])}</text><text x="${Wd-m.r}" y="${h-3}" text-anchor="end">${dstr(R[R.length-1][0])}</text><line id="rx" y1="8" y2="${h-16}" stroke="#41507a" style="display:none"/></svg>`;
+  rb.innerHTML=r;
+  const sv=$("#rsvg"), rx=$("#rx");
+  sv.onmousemove=e=>{ const b=sv.getBoundingClientRect(); const i=Math.max(0,Math.min(R.length-1,Math.round((e.clientX-b.left-m.l)/((Wd-m.l-m.r)/(R.length-1||1)))));
+    rx.setAttribute("x1",sxr(i)); rx.setAttribute("x2",sxr(i)); rx.style.display=""; showTip(e,`${R[i][0].slice(0,4)}-${dstr(R[i][0])} 기준 상관 <b>${R[i][1].toFixed(2)}</b>`); };
+  sv.onmouseleave=()=>{ rx.style.display="none"; hideTip(); };
+}
+
+// 아침 음성 브리핑 (주가 아나운서와 같은 Web Speech API)
+function briefing(){
+  const d=st.data; if(!d) return "";
+  const pc=v=>`${v>0?"플러스":v<0?"마이너스":""} ${Math.abs(v).toFixed(1)}퍼센트`;
+  const m=d.market, t=d.themes;
+  let s=`어젯밤 미국 증시. 에스앤피 ${pc(m["^GSPC"]?.ret||0)}, 나스닥 ${pc(m["^IXIC"]?.ret||0)}, 반도체 지수 ${pc(m["^SOX"]?.ret||0)}. `;
+  if(t.length) s+=`가장 강한 테마는 ${t[0].name} ${pc(t[0].ret)}, 가장 약한 테마는 ${t[t.length-1].name} ${pc(t[t.length-1].ret)}. `;
+  const nq=d.futures&&d.futures["NQ=F"]; if(nq) s+=`마감 이후 나스닥 선물은 ${pc(nq.drift)}. `;
+  s+=`오늘 상승 확률 상위는 `+d.stocks.slice(0,3).map(x=>`${x.name} ${x.pUp.toFixed(0)}퍼센트`).join(", ")+". ";
+  const my=d.stocks.filter(x=>d.mine.includes(x.code));
+  if(my.length) s+="내 종목은 "+my.map(x=>`${x.name} ${x.pUp.toFixed(0)}퍼센트, ${x.drivers[0].name} ${pc(x.drivers[0].ret)} 영향`).join(". ")+". ";
+  return s+"통계적 참고치이며 투자 권유가 아닙니다.";
+}
+$("#bSay").onclick=()=>{ if(!("speechSynthesis" in window)) return; speechSynthesis.cancel();
+  const u=new SpeechSynthesisUtterance(briefing()); u.lang="ko-KR"; u.rate=1.05;
+  const v=speechSynthesis.getVoices().find(v=>/ko/i.test(v.lang)); if(v) u.voice=v; speechSynthesis.speak(u); };
+$("#bRefresh").onclick=()=>load(true);
+$("#bDemo").onclick=()=>{ st.demo=!st.demo; st.staticMode=false; load(true); };
+load(false);
+</script>
+</body>
+</html>

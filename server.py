@@ -329,6 +329,32 @@ def search(q):
     return items[:10]
 
 
+# ---------------------------------------------------------- 미국→한국 연동 예측 (uslink.py)
+import uslink  # noqa: E402
+
+DATA = os.path.join(HERE, "data")
+_engines = {}
+
+
+def engine(demo):
+    if demo not in _engines:
+        src = uslink.DemoSource() if demo else uslink.DataSource(http_get, parse_bars, os.path.join(DATA, "cache"))
+        _engines[demo] = uslink.Engine(src, DATA, demo=demo)
+    return _engines[demo]
+
+
+def uslink_codes(qs):
+    codes = [c.strip() for c in qs.get("codes", [""])[0].split(",") if c.strip()]
+    codes = [c for c in codes if c.isdigit() and len(c) == 6][:30]
+    names = {}
+    for kv in qs.get("names", [""])[0].split(","):
+        if ":" in kv:
+            c, n = kv.split(":", 1)
+            names[c.strip()] = n.strip()[:20]
+    base = [c for c, _, _ in uslink.KR_UNIVERSE]
+    return list(dict.fromkeys(codes + base)), names, codes
+
+
 # ------------------------------------------------------------- HTTP server
 class Handler(SimpleHTTPRequestHandler):
     def __init__(self, *a, **kw):
@@ -385,8 +411,19 @@ class Handler(SimpleHTTPRequestHandler):
                     return self._json({"ok": True, "url": FCHART.format(code=code, count=5), "raw": t[:3000]})
                 return self._json({"ok": True, "url": NEW_STOCK.format(code=code),
                                    "raw": http_get(NEW_STOCK.format(code=code))})
+            if u.path == "/api/uslink":
+                demo = qs.get("demo", ["0"])[0] == "1"
+                codes, names, mine = uslink_codes(qs)
+                res = engine(demo).run(codes, force=qs.get("force", ["0"])[0] == "1", names=names)
+                return self._json(dict(res, mine=mine))
+            if u.path == "/api/uslink/pair":
+                demo = qs.get("demo", ["0"])[0] == "1"
+                code, sym = qs.get("kr", [""])[0][:6], qs.get("us", [""])[0][:12]
+                if not (code.isdigit() and len(code) == 6 and sym in uslink.US_TICKERS):
+                    return self._json({"ok": False, "error": "bad pair"}, 400)
+                return self._json(engine(demo).pair(code, sym))
             if u.path == "/api/ping":
-                return self._json({"ok": True, "server": "stock-announcer", "version": 1})
+                return self._json({"ok": True, "server": "stock-announcer", "version": 2, "uslink": True})
         except Exception as e:  # noqa
             return self._json({"ok": False, "error": str(e)}, 502)
         return super().do_GET()

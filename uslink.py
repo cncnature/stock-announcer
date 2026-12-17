@@ -1,0 +1,743 @@
+# -*- coding: utf-8 -*-
+"""
+미국 → 한국 연동 예측 엔진 (US→KR Overnight Link Engine)
+-------------------------------------------------------
+* 표준 라이브러리만 사용 (numpy 없음). server.py 가 import 해서 /api/uslink* 로 제공.
+* 아이디어(요약)
+  1) 시간 정렬: 한국 거래일 D 의 등락은 "D 이전에 끝난 가장 최근 미국 정규장" 과 짝을 짓는다.
+     (미국 장 마감 06:00 KST(서머타임 05:00) → 한국 장 시작 09:00 KST)
+  2) 연동 종목 자동 발굴: 한국 종목마다 미국 종목/ETF 수십 개와의 '다음날' 수익률 상관을 계산해
+     통계적으로 유의하고(|t|>2) 기간을 둘로 나눠도 부호가 유지되는(안정성) 미국 종목을 고른다.
+     테마상 연관(사전지식)은 가점만 주고, 숫자가 받쳐주지 않으면 '테마 주장 미검증' 으로 표시한다.
+  3) 확률 모형: [연동 종목 합성신호, 미국 시장, 반도체지수, VIX 변화, 원/달러, 자기 전일 수익률]
+     6개 특징으로 L2 로지스틱 회귀(IRLS) → P(종가 상승), P(시가 갭 상승).
+  4) 정직한 검증: 마지막 60거래일은 학습에 쓰지 않고(종목 선택 포함) 적중률·Brier 점수·기준선 대비
+     개선도(skill)를 함께 보여준다. 매일의 사전 예측은 data/uslink_log.json 에 남겨 실제 결과로 채점.
+  5) 선물 보정: 미국 정규장 마감 이후 S&P500/나스닥100 선물의 움직임을 시장 특징에 더한다.
+* 이 결과는 과거 통계에 근거한 참고치이며 투자 권유가 아니다.
+
+[주의] 데이터 출처는 Yahoo Finance chart API(비공식, 미국·선물·환율)와 네이버 fchart(국내 일봉)이다.
+       둘 다 공개 문서가 없는 경로라 형식이 바뀌면 동작이 멈출 수 있다.
+"""
+import bisect
+import json
+import math
+import os
+import random
+import threading
+import time
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+
+KST = timezone(timedelta(hours=9))
+
+# ------------------------------------------------------------------ 유니버스
+THEMES = {
+    "semi": "반도체·AI칩", "hbm": "HBM·메모리", "power": "AI전력·원전", "ev": "2차전지·EV",
+    "bigtech": "빅테크·플랫폼", "bio": "바이오·비만약", "defense": "방산·우주", "ship": "조선·LNG",
+    "energy": "정유·에너지", "fin": "금융", "auto": "자동차", "robot": "로봇", "crypto": "가상자산",
+    "apple": "애플 공급망", "steel": "철강·소재",
+}
+
+# 미국 쪽 후보 (Yahoo 심볼: (이름, 테마들))
+US_TICKERS = {
+    "NVDA": ("엔비디아", ["semi", "hbm"]), "AMD": ("AMD", ["semi"]), "MU": ("마이크론", ["hbm", "semi"]),
+    "AVGO": ("브로드컴", ["semi"]), "TSM": ("TSMC", ["semi"]), "ASML": ("ASML", ["semi"]),
+    "AMAT": ("어플라이드", ["semi"]), "LRCX": ("램리서치", ["semi"]), "SMH": ("반도체ETF", ["semi", "hbm"]),
+    "GEV": ("GE버노바", ["power"]), "CEG": ("컨스텔레이션", ["power"]), "VST": ("비스트라", ["power"]),
+    "ETN": ("이튼", ["power"]), "SMR": ("뉴스케일", ["power"]), "OKLO": ("오클로", ["power"]),
+    "TSLA": ("테슬라", ["ev", "robot", "auto"]), "ALB": ("앨버말", ["ev"]), "LIT": ("리튬·배터리ETF", ["ev"]),
+    "AAPL": ("애플", ["apple", "bigtech"]), "MSFT": ("마이크로소프트", ["bigtech"]),
+    "GOOGL": ("알파벳", ["bigtech"]), "META": ("메타", ["bigtech"]), "AMZN": ("아마존", ["bigtech"]),
+    "LLY": ("일라이릴리", ["bio"]), "NVO": ("노보노디스크", ["bio"]), "XBI": ("바이오ETF", ["bio"]),
+    "LMT": ("록히드마틴", ["defense"]), "NOC": ("노스롭", ["defense"]), "RKLB": ("로켓랩", ["defense"]),
+    "ITA": ("방산ETF", ["defense"]), "LNG": ("셰니어", ["ship", "energy"]), "XOM": ("엑슨모빌", ["energy"]),
+    "JPM": ("JP모건", ["fin"]), "GM": ("GM", ["auto"]), "F": ("포드", ["auto"]),
+    "ISRG": ("인튜이티브", ["robot"]), "COIN": ("코인베이스", ["crypto"]), "MSTR": ("스트래티지", ["crypto"]),
+    "BTC-USD": ("비트코인", ["crypto"]), "NUE": ("뉴코어", ["steel"]), "FCX": ("프리포트", ["steel"]),
+}
+# 시장 전체 특징
+MARKET = {"^GSPC": "S&P500", "^IXIC": "나스닥", "^SOX": "필라델피아 반도체", "^VIX": "VIX", "KRW=X": "원/달러"}
+FUTURES = {"ES=F": "S&P500 선물", "NQ=F": "나스닥100 선물"}
+
+# 한국 쪽 기본 유니버스 (코드, 이름, 테마)
+KR_UNIVERSE = [
+    ("005930", "삼성전자", ["semi", "hbm", "apple"]), ("000660", "SK하이닉스", ["hbm", "semi"]),
+    ("042700", "한미반도체", ["hbm", "semi"]), ("058470", "리노공업", ["semi"]), ("039030", "이오테크닉스", ["semi"]),
+    ("034020", "두산에너빌리티", ["power"]), ("267260", "HD현대일렉트릭", ["power"]), ("010120", "LS ELECTRIC", ["power"]),
+    ("298040", "효성중공업", ["power"]), ("052690", "한전기술", ["power"]),
+    ("373220", "LG에너지솔루션", ["ev"]), ("006400", "삼성SDI", ["ev"]), ("247540", "에코프로비엠", ["ev"]),
+    ("086520", "에코프로", ["ev"]), ("003670", "포스코퓨처엠", ["ev", "steel"]),
+    ("005380", "현대차", ["auto"]), ("000270", "기아", ["auto"]), ("012330", "현대모비스", ["auto"]),
+    ("035420", "NAVER", ["bigtech"]), ("035720", "카카오", ["bigtech"]),
+    ("207940", "삼성바이오로직스", ["bio"]), ("068270", "셀트리온", ["bio"]), ("196170", "알테오젠", ["bio"]),
+    ("012450", "한화에어로스페이스", ["defense"]), ("079550", "LIG넥스원", ["defense"]), ("064350", "현대로템", ["defense"]),
+    ("047810", "한국항공우주", ["defense"]),
+    ("329180", "HD현대중공업", ["ship"]), ("042660", "한화오션", ["ship", "defense"]), ("010140", "삼성중공업", ["ship"]),
+    ("096770", "SK이노베이션", ["energy", "ev"]), ("010950", "S-Oil", ["energy"]),
+    ("105560", "KB금융", ["fin"]), ("055550", "신한지주", ["fin"]),
+    ("011070", "LG이노텍", ["apple"]), ("009150", "삼성전기", ["apple", "semi"]),
+    ("277810", "레인보우로보틱스", ["robot"]), ("005490", "POSCO홀딩스", ["steel", "ev"]),
+    ("039490", "키움증권", ["fin", "crypto"]),
+]
+KR_NAME = {c: n for c, n, _ in KR_UNIVERSE}
+KR_THEME = {c: t for c, _, t in KR_UNIVERSE}
+
+FEATURES = ["연동종목 합성", "미국 시장", "반도체지수", "VIX 변화", "원/달러", "자기 전일"]
+TEST_DAYS = 60
+MIN_ROWS = 160
+
+YAHOO = "https://{host}/v8/finance/chart/{sym}?range={rng}&interval={iv}&includePrePost=false"
+
+
+def kst_now():
+    return datetime.now(KST)
+
+
+# ------------------------------------------------------------------ 작은 선형대수
+def solve(A, b):
+    """가우스 소거 (부분 피벗). A: n x n, b: n"""
+    n = len(b)
+    M = [row[:] + [b[i]] for i, row in enumerate(A)]
+    for c in range(n):
+        p = max(range(c, n), key=lambda r: abs(M[r][c]))
+        if abs(M[p][c]) < 1e-12:
+            return [0.0] * n
+        M[c], M[p] = M[p], M[c]
+        for r in range(c + 1, n):
+            f = M[r][c] / M[c][c]
+            if f:
+                for k in range(c, n + 1):
+                    M[r][k] -= f * M[c][k]
+    x = [0.0] * n
+    for r in range(n - 1, -1, -1):
+        x[r] = (M[r][n] - sum(M[r][k] * x[k] for k in range(r + 1, n))) / M[r][r]
+    return x
+
+
+def sigmoid(z):
+    if z < -35:
+        return 1e-15
+    if z > 35:
+        return 1 - 1e-15
+    return 1.0 / (1.0 + math.exp(-z))
+
+
+def standardize(X):
+    m = len(X[0])
+    mu = [sum(r[j] for r in X) / len(X) for j in range(m)]
+    sd = []
+    for j in range(m):
+        v = sum((r[j] - mu[j]) ** 2 for r in X) / max(1, len(X) - 1)
+        sd.append(math.sqrt(v) or 1.0)
+    return mu, sd
+
+
+def zrow(r, mu, sd):
+    return [1.0] + [(r[j] - mu[j]) / sd[j] for j in range(len(r))]
+
+
+def fit_logit(X, y, lam=2.0, iters=8):
+    """L2 로지스틱 회귀 (IRLS / 뉴턴법). X: 원 특징, y: 0/1. 반환 (계수, mu, sd)"""
+    mu, sd = standardize(X)
+    Z = [zrow(r, mu, sd) for r in X]
+    k = len(Z[0])
+    b = [0.0] * k
+    for _ in range(iters):
+        H = [[0.0] * k for _ in range(k)]
+        g = [0.0] * k
+        for z, t in zip(Z, y):
+            s = sum(bi * zi for bi, zi in zip(b, z))
+            p = sigmoid(s)
+            w = p * (1 - p)
+            e = t - p
+            for i in range(k):
+                zi = z[i]
+                g[i] += zi * e
+                wz = w * zi
+                Hi = H[i]
+                for j in range(i, k):
+                    Hi[j] += wz * z[j]
+        for i in range(k):
+            for j in range(i):
+                H[i][j] = H[j][i]
+            if i:
+                H[i][i] += lam
+                g[i] -= lam * b[i]
+        step = solve(H, g)
+        b = [bi + si for bi, si in zip(b, step)]
+        if max(abs(s) for s in step) < 1e-6:
+            break
+    return b, mu, sd
+
+
+def fit_ridge(X, y, lam=5.0):
+    mu, sd = standardize(X)
+    Z = [zrow(r, mu, sd) for r in X]
+    k = len(Z[0])
+    A = [[0.0] * k for _ in range(k)]
+    c = [0.0] * k
+    for z, t in zip(Z, y):
+        for i in range(k):
+            c[i] += z[i] * t
+            for j in range(k):
+                A[i][j] += z[i] * z[j]
+    for i in range(1, k):
+        A[i][i] += lam
+    return solve(A, c), mu, sd
+
+
+def predict(model, r):
+    b, mu, sd = model
+    return sum(bi * zi for bi, zi in zip(b, zrow(r, mu, sd)))
+
+
+def corr_beta(xs, ys):
+    n = len(xs)
+    if n < 20:
+        return 0.0, 0.0, 0.0
+    mx, my = sum(xs) / n, sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    syy = sum((y - my) ** 2 for y in ys)
+    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    if sxx <= 0 or syy <= 0:
+        return 0.0, 0.0, 0.0
+    r = sxy / math.sqrt(sxx * syy)
+    beta = sxy / sxx
+    t = r * math.sqrt((n - 2) / max(1e-9, 1 - r * r))
+    return r, beta, t
+
+
+# ------------------------------------------------------------------ 데이터 계층
+class Series:
+    """일봉 시계열: dates(YYYYMMDD 오름차순), o/c dict"""
+    __slots__ = ("dates", "o", "c", "meta")
+
+    def __init__(self, rows, meta=None):
+        rows = sorted({d: (o, c) for d, o, c in rows if c}.items())
+        self.dates = [d for d, _ in rows]
+        self.o = {d: v[0] for d, v in rows}
+        self.c = {d: v[1] for d, v in rows}
+        self.meta = meta or {}
+
+    def ret(self, d):
+        """d 일의 종가 대비 전일 종가 수익률"""
+        i = bisect.bisect_left(self.dates, d)
+        if i <= 0 or i >= len(self.dates) or self.dates[i] != d:
+            return None
+        p = self.c[self.dates[i - 1]]
+        return self.c[d] / p - 1 if p else None
+
+    def last_before(self, d):
+        """d 보다 앞선 가장 최근 날짜"""
+        i = bisect.bisect_left(self.dates, d)
+        return self.dates[i - 1] if i > 0 else None
+
+
+class DataSource:
+    def __init__(self, http_get, parse_bars, cache_dir):
+        self.http_get = http_get
+        self.parse_bars = parse_bars
+        self.cache_dir = cache_dir
+        os.makedirs(cache_dir, exist_ok=True)
+        self.pool = ThreadPoolExecutor(max_workers=6)
+        self.errors = []
+
+    # 디스크 캐시: 반복 실행·재시작 시 Yahoo/네이버 호출을 줄인다
+    def _disk(self, key, ttl, fn):
+        path = os.path.join(self.cache_dir, urllib.parse.quote(key, safe="") + ".json")
+        try:
+            if time.time() - os.path.getmtime(path) < ttl:
+                with open(path, encoding="utf-8") as f:
+                    return json.load(f)
+        except Exception:
+            pass
+        data = fn()
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+        except Exception:
+            pass
+        return data
+
+    def yahoo(self, sym, rng="2y", iv="1d", ttl=600):
+        def get():
+            last = None
+            for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+                try:
+                    url = YAHOO.format(host=host, sym=urllib.parse.quote(sym, safe=""), rng=rng, iv=iv)
+                    return self.http_get(url, timeout=10, cache_sec=30)
+                except Exception as e:  # noqa
+                    last = e
+            raise last
+        return self._disk(f"y_{sym}_{rng}_{iv}", ttl, get)
+
+    def us_series(self, sym):
+        d = self.yahoo(sym)
+        res = (d.get("chart") or {}).get("result") or []
+        if not res:
+            raise ValueError(f"{sym}: no data")
+        r = res[0]
+        meta = r.get("meta") or {}
+        off = int(meta.get("gmtoffset") or 0)
+        ts = r.get("timestamp") or []
+        q = ((r.get("indicators") or {}).get("quote") or [{}])[0]
+        adj = (((r.get("indicators") or {}).get("adjclose") or [{}])[0]).get("adjclose")
+        rows = []
+        for i, t in enumerate(ts):
+            c, o = (q.get("close") or [None])[i], (q.get("open") or [None])[i]
+            if c is None:
+                continue
+            f = (adj[i] / c) if adj and adj[i] and c else 1.0   # 분할·배당 수정
+            day = datetime.fromtimestamp(t + off, tz=timezone.utc).strftime("%Y%m%d")
+            rows.append((day, (o or c) * f, c * f))
+        return Series(rows, meta)
+
+    def kr_series(self, code):
+        url = f"https://fchart.stock.naver.com/sise.nhn?symbol={code}&timeframe=day&count=520&requestType=0"
+        try:
+            bars = self._disk(f"n_{code}", 600, lambda: self.parse_bars(self.http_get(url, as_json=False, cache_sec=30)))
+            if len(bars) > 50:
+                return Series([(b["d"], b["o"], b["c"]) for b in bars])
+        except Exception as e:  # noqa
+            self.errors.append(f"naver {code}: {e}")
+        for suf in (".KS", ".KQ"):   # 네이버가 막히면 Yahoo 로 대체
+            try:
+                s = self.us_series(code + suf)
+                if len(s.dates) > 50:
+                    return s
+            except Exception:
+                pass
+        raise ValueError(f"{code}: no KR data")
+
+    def fetch_all(self, us_syms, kr_codes):
+        def us(s):
+            try:
+                return s, self.us_series(s)
+            except Exception as e:  # noqa
+                self.errors.append(f"{s}: {e}")
+                return s, None
+
+        def kr(c):
+            try:
+                return c, self.kr_series(c)
+            except Exception as e:  # noqa
+                self.errors.append(f"{c}: {e}")
+                return c, None
+        U = {s: v for s, v in self.pool.map(us, us_syms) if v}
+        K = {c: v for c, v in self.pool.map(kr, kr_codes) if v}
+        return U, K
+
+    def futures_drift(self, sym, us_close_ts):
+        """미국 정규장 마감 시각 이후 선물 변화율(%)"""
+        try:
+            d = self.yahoo(sym, rng="5d", iv="15m", ttl=120)
+            r = d["chart"]["result"][0]
+            ts = r.get("timestamp") or []
+            cl = r["indicators"]["quote"][0]["close"]
+            base = None
+            for t, c in zip(ts, cl):
+                if c is not None and t <= us_close_ts:
+                    base = c
+            last = r["meta"].get("regularMarketPrice") or next((c for c in reversed(cl) if c), None)
+            if base and last:
+                return last / base - 1, r["meta"].get("regularMarketTime")
+        except Exception as e:  # noqa
+            self.errors.append(f"{sym} 15m: {e}")
+        return None, None
+
+
+# ------------------------------------------------------------------ 데모 데이터 (네트워크 없이 전 과정 검증)
+class DemoSource(DataSource):
+    def __init__(self, seed=7):
+        self.errors = []
+        rnd = random.Random(seed)
+        start = datetime(2024, 12, 2)
+        days = []
+        d = start
+        while len(days) < 520:
+            if d.weekday() < 5:
+                days.append(d.strftime("%Y%m%d"))
+            d += timedelta(days=1)
+        self.days = days
+        tk = list(THEMES)
+        F = {t: [rnd.gauss(0, 0.012) for _ in days] for t in tk}
+        mkt = [rnd.gauss(0.0004, 0.009) for _ in days]
+        self.U = {}
+        for s, (_, th) in US_TICKERS.items():
+            r = [mkt[i] * 1.1 + sum(F[t][i] for t in th) / len(th) * 1.4 + rnd.gauss(0, 0.012) for i in range(len(days))]
+            self.U[s] = self._mk(r, rnd)
+        self.U["^GSPC"] = self._mk(mkt, rnd)
+        self.U["^IXIC"] = self._mk([m * 1.25 + F["bigtech"][i] * .3 for i, m in enumerate(mkt)], rnd)
+        self.U["^SOX"] = self._mk([m * 1.6 + F["semi"][i] * 1.2 for i, m in enumerate(mkt)], rnd)
+        self.U["^VIX"] = self._mk([-m * 5 + rnd.gauss(0, .03) for m in mkt], rnd, 16)
+        self.U["KRW=X"] = self._mk([-m * .25 + rnd.gauss(0, .003) for m in mkt], rnd, 1400)
+        self.K = {}
+        for c, _, th in KR_UNIVERSE:
+            load = rnd.uniform(.35, .75)
+            cl, op = [], []
+            for i in range(len(days)):
+                us = mkt[i] + sum(F[t][i] for t in th) / len(th)   # 같은 날짜의 미국 세션 → 다음 한국 영업일
+                gap = load * us * 0.9 + rnd.gauss(0, .004)
+                intr = load * us * 0.15 + rnd.gauss(0, .014)
+                op.append(gap)
+                cl.append(gap + intr)
+            self.K[c] = self._mk(cl, rnd, 50000, op, kr_shift=True)
+
+    def _mk(self, rets, rnd, p0=100.0, gaps=None, kr_shift=False):
+        rows, p = [], p0
+        for i, d in enumerate(self.days):
+            o = p * (1 + (gaps[i] if gaps else rets[i] * .3))
+            p = p * (1 + rets[i])
+            dd = d
+            if kr_shift:   # 한국 날짜 = 미국 날짜 다음 영업일
+                dt = datetime.strptime(d, "%Y%m%d") + timedelta(days=1)
+                while dt.weekday() >= 5:
+                    dt += timedelta(days=1)
+                dd = dt.strftime("%Y%m%d")
+            rows.append((dd, o, p))
+        return Series(rows, {"regularMarketPrice": p})
+
+    def fetch_all(self, us_syms, kr_codes):
+        return ({s: self.U[s] for s in us_syms if s in self.U},
+                {c: self.K[c] for c in kr_codes if c in self.K})
+
+    def futures_drift(self, sym, us_close_ts):
+        return (0.0021 if sym == "ES=F" else 0.0034), None
+
+
+# ------------------------------------------------------------------ 엔진
+class Engine:
+    def __init__(self, src, data_dir, demo=False):
+        self.src = src
+        self.data_dir = data_dir
+        self.demo = demo
+        self.lock = threading.Lock()
+        self.cache = {}
+
+    # 한국 대상 거래일(예측할 날) 과 대응되는 미국 정규장 상태
+    def target_day(self, now):
+        if self.demo:
+            d = datetime.strptime(self.src.days[-1], "%Y%m%d") + timedelta(days=1)
+            while d.weekday() >= 5:
+                d += timedelta(days=1)
+            return d.strftime("%Y%m%d"), False
+        d = now
+        after_close = (now.hour, now.minute) >= (15, 30)
+        if after_close or d.weekday() >= 5:
+            d = d + timedelta(days=1)
+            while d.weekday() >= 5:
+                d += timedelta(days=1)
+        return d.strftime("%Y%m%d"), (not after_close and now.weekday() < 5 and now.hour >= 9)
+
+    def run(self, codes, force=False, names=None):
+        for c, n in (names or {}).items():
+            if n and c not in KR_NAME:
+                KR_NAME[c] = n
+        key = ",".join(sorted(codes))
+        with self.lock:
+            hit = self.cache.get(key)
+            if hit and not force and time.time() - hit[0] < (3600 if self.demo else 300):
+                return hit[1]
+            self.src.errors = []
+            res = self._run(codes)
+            self.cache[key] = (time.time(), res)
+            return res
+
+    def _run(self, codes):
+        t0 = time.time()
+        now = kst_now()
+        target, kr_open = self.target_day(now)
+        us_syms = list(US_TICKERS) + list(MARKET)
+        U, K = self.src.fetch_all(us_syms, codes)
+        spx = U.get("^GSPC")
+        if not spx or not K:
+            return {"ok": False, "error": "미국 또는 한국 시세 기록을 받지 못했습니다.", "errors": self.src.errors[:20]}
+
+        # 이번 예측에 쓰는 미국 세션: target 보다 앞선 최근 날짜
+        sess = spx.last_before(target)
+        meta = spx.meta or {}
+        reg = ((meta.get("currentTradingPeriod") or {}).get("regular") or {})
+        now_ts = time.time()
+        us_live = bool(reg.get("start") and reg.get("start") <= now_ts < reg.get("end", 0))
+        provisional = us_live and sess == spx.dates[-1]
+        # 그 세션의 미국 정규장 마감(16:00 현지) 시각 → 이후 선물 변화 = 장 마감 뒤 새 정보
+        close_ts = None
+        if sess and not provisional:
+            off = int(meta.get("gmtoffset") or -18000)
+            close_ts = int(datetime.strptime(sess + "16", "%Y%m%d%H").replace(tzinfo=timezone.utc).timestamp()) - off
+        drift = {}
+        if close_ts and not self.demo:
+            for f in FUTURES:
+                v, _ = self.src.futures_drift(f, close_ts)
+                if v is not None:
+                    drift[f] = v
+        elif self.demo:
+            for f in FUTURES:
+                drift[f] = self.src.futures_drift(f, 0)[0]
+        fut = (sum(drift.values()) / len(drift)) if drift else 0.0
+
+        # 어젯밤 미국 등락
+        last_us = {}
+        for s, ser in U.items():
+            d = ser.last_before(target)
+            r = ser.ret(d) if d else None
+            if r is not None:
+                last_us[s] = {"ret": r * 100, "date": d, "stale": d != sess}
+        themes = self._themes(last_us)
+
+        stocks = []
+        for c in codes:
+            ser = K.get(c)
+            if not ser:
+                continue
+            try:
+                st = self._stock(c, ser, U, target, sess, fut, kr_open)
+                if st:
+                    stocks.append(st)
+            except Exception as e:  # noqa
+                self.src.errors.append(f"{c} model: {e}")
+        stocks.sort(key=lambda s: -s["pUp"])
+        for i, s in enumerate(stocks):
+            s["rank"] = i + 1
+        log = self._log(target, sess, provisional, now, stocks, K)
+        return {
+            "ok": True, "demo": self.demo, "generatedAt": now.strftime("%Y-%m-%d %H:%M:%S KST"),
+            "elapsed": round(time.time() - t0, 2), "target": target, "usSession": sess,
+            "usLive": us_live, "provisional": provisional, "krOpen": kr_open,
+            "futures": {k: {"name": FUTURES[k], "drift": v * 100} for k, v in drift.items()},
+            "market": {s: dict(last_us[s], name=n) for s, n in MARKET.items() if s in last_us},
+            "usMovers": sorted(({"sym": s, "name": US_TICKERS[s][0], "themes": US_TICKERS[s][1], **last_us[s]}
+                                for s in US_TICKERS if s in last_us), key=lambda x: -x["ret"]),
+            "themes": themes, "stocks": stocks, "track": log,
+            "features": FEATURES, "themeNames": THEMES, "errors": self.src.errors[:20],
+        }
+
+    def _themes(self, last_us):
+        out = []
+        for k, label in THEMES.items():
+            mem = [s for s, (_, th) in US_TICKERS.items() if k in th and s in last_us]
+            if not mem:
+                continue
+            avg = sum(last_us[s]["ret"] for s in mem) / len(mem)
+            out.append({"key": k, "name": label, "ret": avg,
+                        "members": sorted(({"sym": s, "name": US_TICKERS[s][0], "ret": last_us[s]["ret"]} for s in mem),
+                                          key=lambda x: -x["ret"]),
+                        "kr": [c for c, _, th in KR_UNIVERSE if k in th]})
+        out.sort(key=lambda x: -x["ret"])
+        return out
+
+    # 한 종목: 정렬 → 연동종목 선택 → 로지스틱 학습/검증 → 오늘 확률
+    def _stock(self, code, K, U, target, sess, fut, kr_open):
+        rows = []
+        kd = [d for d in K.dates if d < target]
+        prev_s = None
+        for i in range(2, len(kd)):
+            d, p1, p2 = kd[i], kd[i - 1], kd[i - 2]
+            s = U["^GSPC"].last_before(d)
+            if not s or s == prev_s:          # 미국 휴장 등으로 같은 세션이 겹치면 제외
+                prev_s = s
+                continue
+            prev_s = s
+            row = {"d": d, "s": s, "gap": K.o[d] / K.c[p1] - 1, "cl": K.c[d] / K.c[p1] - 1,
+                   "intra": K.c[d] / K.o[d] - 1 if K.o[d] else 0, "own": K.c[p1] / K.c[p2] - 1, "us": {}}
+            for sym, ser in U.items():
+                r = ser.ret(s) if s in ser.c else None
+                if r is not None:
+                    row["us"][sym] = r
+            if "^GSPC" in row["us"]:
+                rows.append(row)
+        rows = rows[-480:]
+        if len(rows) < MIN_ROWS:
+            return None
+        train, test = rows[:-TEST_DAYS], rows[-TEST_DAYS:]
+
+        def select(rs):
+            cand = []
+            ys = [r["cl"] for r in rs]
+            half = len(rs) // 2
+            for sym in US_TICKERS:
+                xs = [r["us"].get(sym, 0.0) for r in rs]
+                if sum(1 for r in rs if sym in r["us"]) < len(rs) * .8:
+                    continue
+                r, beta, t = corr_beta(xs, ys)
+                r1, _, _ = corr_beta(xs[:half], ys[:half])
+                r2, _, _ = corr_beta(xs[half:], ys[half:])
+                prior = bool(set(US_TICKERS[sym][1]) & set(KR_THEME.get(code, [])))
+                stable = (r1 > 0) == (r2 > 0) and abs(r1) > .05 and abs(r2) > .05
+                score = abs(r) + (.04 if prior else 0) + (.02 if stable else -.05)
+                cand.append({"sym": sym, "name": US_TICKERS[sym][0], "corr": r, "beta": beta, "t": t,
+                             "prior": prior, "stable": stable, "score": score, "r1": r1, "r2": r2})
+            cand.sort(key=lambda x: -x["score"])
+            top = [c for c in cand if c["corr"] > 0 and abs(c["t"]) > 2][:3] or cand[:1]
+            return top, cand
+
+        def feats(r, drivers, mkt_add=0.0):
+            comp = sum(dv["beta"] * r["us"].get(dv["sym"], 0.0) for dv in drivers) / max(1, len(drivers))
+            u = r["us"]
+            mkt = (u.get("^GSPC", 0) + u.get("^IXIC", u.get("^GSPC", 0))) / 2 + mkt_add
+            vix = math.log(1 + u["^VIX"]) if u.get("^VIX") not in (None, -1) else 0.0
+            return [comp, mkt, u.get("^SOX", 0.0), vix, u.get("KRW=X", 0.0), r["own"]]
+
+        # (1) 표본 외 검증: 학습 구간만으로 종목 선택 + 학습 → 마지막 60일 채점
+        drv_tr, _ = select(train)
+        Xtr = [feats(r, drv_tr) for r in train]
+        m_up = fit_logit(Xtr, [1 if r["cl"] > 0 else 0 for r in train])
+        m_gap = fit_logit(Xtr, [1 if r["gap"] > 0 else 0 for r in train])
+        base = sum(1 for r in train if r["cl"] > 0) / len(train)
+        hits = hits_hi = n_hi = 0
+        brier = brier_ref = 0.0
+        ghits = 0
+        for r in test:
+            x = feats(r, drv_tr)
+            p = sigmoid(predict(m_up, x))
+            y = 1 if r["cl"] > 0 else 0
+            hits += (p > .5) == (y == 1)
+            brier += (p - y) ** 2
+            brier_ref += (base - y) ** 2
+            if abs(p - .5) >= .1:
+                n_hi += 1
+                hits_hi += (p > .5) == (y == 1)
+            pg = sigmoid(predict(m_gap, x))
+            ghits += (pg > .5) == (r["gap"] > 0)
+        nt = len(test)
+        test_up = sum(1 for r in test if r["cl"] > 0) / nt
+        oos = {"n": nt, "acc": hits / nt * 100, "gapAcc": ghits / nt * 100,
+               "naive": max(test_up, 1 - test_up) * 100, "brier": brier / nt,
+               "skill": (1 - brier / brier_ref) * 100 if brier_ref else 0.0,
+               "hiN": n_hi, "hiAcc": (hits_hi / n_hi * 100) if n_hi else None}
+
+        # (2) 전체 기간으로 다시 선택·학습 → 오늘 예측
+        drivers, cand = select(rows)
+        X = [feats(r, drivers) for r in rows]
+        M_up = fit_logit(X, [1 if r["cl"] > 0 else 0 for r in rows])
+        M_gap = fit_logit(X, [1 if r["gap"] > 0 else 0 for r in rows])
+        L_cl = fit_ridge(X, [r["cl"] * 100 for r in rows])
+        L_gap = fit_ridge(X, [r["gap"] * 100 for r in rows])
+
+        # 오늘 특징
+        now_us = {}
+        for sym, ser in U.items():
+            v = ser.ret(sess) if sess in ser.c else None
+            if v is not None:
+                now_us[sym] = v
+        kprev = [d for d in K.dates if d < target]
+        own = K.c[kprev[-1]] / K.c[kprev[-2]] - 1 if len(kprev) > 1 else 0.0
+        xr = {"us": now_us, "own": own}
+        x = feats(xr, drivers, mkt_add=fut)
+        x0 = feats(xr, drivers)
+        zU = predict(M_up, x)
+        p_up = sigmoid(zU)
+        p_gap = sigmoid(predict(M_gap, x))
+        b, mu, sd = M_up
+        contrib = [{"f": FEATURES[j], "raw": x[j] * 100, "z": b[j + 1] * (x[j] - mu[j]) / sd[j]} for j in range(len(x))]
+
+        # 대표 연동 종목 구간별 조건부 확률 (가장 직관적인 근거 표)
+        top = drivers[0]
+        buckets = [(-99, -3), (-3, -1), (-1, 1), (1, 3), (3, 99)]
+        cond = []
+        for lo, hi in buckets:
+            sel = [r for r in rows if lo <= r["us"].get(top["sym"], 0) * 100 < hi]
+            if sel:
+                cond.append({"lo": lo, "hi": hi, "n": len(sel),
+                             "pUp": sum(1 for r in sel if r["cl"] > 0) / len(sel) * 100,
+                             "pGap": sum(1 for r in sel if r["gap"] > 0) / len(sel) * 100,
+                             "avg": sum(r["cl"] for r in sel) / len(sel) * 100})
+        cur_top = now_us.get(top["sym"])
+        # 갭 상승일 장중 흐름: 시가에 따라붙으면 손해인지
+        gu = [r["intra"] for r in rows if r["gap"] > .005]
+        intra = {"n": len(gu), "avg": (sum(gu) / len(gu) * 100) if gu else None,
+                 "fadePct": (sum(1 for v in gu if v < 0) / len(gu) * 100) if gu else None}
+
+        today = None
+        if target in K.c and kprev:
+            today = {"ret": (K.c[target] / K.c[kprev[-1]] - 1) * 100,
+                     "gap": (K.o[target] / K.c[kprev[-1]] - 1) * 100}
+        skill = oos["skill"]
+        grade = "A" if skill >= 4 and oos["acc"] >= 56 else "B" if skill >= 1 else "C"
+        return {
+            "code": code, "name": KR_NAME.get(code, code), "themes": KR_THEME.get(code, []),
+            "pUp": p_up * 100, "pGap": p_gap * 100, "pUpNoFut": sigmoid(predict(M_up, x0)) * 100,
+            "expRet": predict(L_cl, x), "expGap": predict(L_gap, x),
+            "drivers": [dict(d, ret=(now_us.get(d["sym"], 0) * 100)) for d in drivers],
+            "themeChecks": [c for c in cand if c["prior"]][:6],
+            "contrib": contrib, "oos": oos, "grade": grade, "cond": cond,
+            "condNow": cur_top * 100 if cur_top is not None else None,
+            "intraday": intra, "today": today, "n": len(rows), "lastClose": K.c[kprev[-1]] if kprev else None,
+        }
+
+    # 사전 예측 기록 + 실제 결과 채점
+    def _log(self, target, sess, provisional, now, stocks, K):
+        path = os.path.join(self.data_dir, "uslink_log_demo.json" if self.demo else "uslink_log.json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                log = json.load(f)
+        except Exception:
+            log = {}
+        ex_ante = (not provisional) and (self.demo or now.strftime("%Y%m%d") < target or now.hour < 9)
+        if ex_ante and stocks:
+            log[target] = {"session": sess, "at": now.strftime("%m-%d %H:%M"),
+                           "p": {s["code"]: [round(s["pUp"], 1), round(s["pGap"], 1)] for s in stocks}}
+            try:
+                os.makedirs(self.data_dir, exist_ok=True)
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(log, f, ensure_ascii=False)
+            except Exception:
+                pass
+        days, n, h, hg, top3n, top3h = [], 0, 0, 0, 0, 0
+        for d in sorted(log):
+            if d > target or (d == target and target not in next(iter(K.values())).c):
+                continue
+            dn = dh = 0
+            ranked = sorted(log[d]["p"].items(), key=lambda kv: -kv[1][0])
+            for i, (c, (pu, pg)) in enumerate(ranked):
+                ser = K.get(c)
+                if not ser or d not in ser.c:
+                    continue
+                pd = ser.last_before(d)
+                if not pd:
+                    continue
+                up = ser.c[d] > ser.c[pd]
+                gup = ser.o[d] > ser.c[pd]
+                hit = (pu > 50) == up
+                dn += 1
+                dh += hit
+                hg += (pg > 50) == gup
+                if i < 3:
+                    top3n += 1
+                    top3h += up
+            if dn:
+                n += dn
+                h += dh
+                days.append({"date": d, "n": dn, "acc": dh / dn * 100})
+        return {"days": days[-20:], "n": n, "acc": (h / n * 100) if n else None,
+                "gapAcc": (hg / n * 100) if n else None,
+                "top3Up": (top3h / top3n * 100) if top3n else None, "logged": len(log)}
+
+    # 쌍 상세: 산점도 + 60일 이동 상관
+    def pair(self, code, sym):
+        U, K = self.src.fetch_all(["^GSPC", sym], [code])
+        if sym not in U or code not in K:
+            return {"ok": False, "error": "데이터 없음"}
+        spx, us, kr = U["^GSPC"], U[sym], K[code]
+        pts = []
+        for i in range(1, len(kr.dates)):
+            d = kr.dates[i]
+            s = spx.last_before(d)
+            r = us.ret(s) if s else None
+            if r is None:
+                continue
+            pts.append([round(r * 100, 3), round((kr.c[d] / kr.c[kr.dates[i - 1]] - 1) * 100, 3),
+                        round((kr.o[d] / kr.c[kr.dates[i - 1]] - 1) * 100, 3), d])
+        pts = pts[-480:]
+        roll = []
+        for i in range(60, len(pts) + 1, 5):
+            w = pts[i - 60:i]
+            r, _, _ = corr_beta([p[0] for p in w], [p[1] for p in w])
+            roll.append([w[-1][3], round(r, 3)])
+        r, beta, t = corr_beta([p[0] for p in pts], [p[1] for p in pts])
+        rg, bg, _ = corr_beta([p[0] for p in pts], [p[2] for p in pts])
+        return {"ok": True, "code": code, "name": KR_NAME.get(code, code), "sym": sym,
+                "usName": US_TICKERS.get(sym, (sym,))[0], "points": pts[-250:], "rolling": roll,
+                "corr": r, "beta": beta, "t": t, "gapCorr": rg, "gapBeta": bg, "n": len(pts)}
