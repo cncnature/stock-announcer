@@ -98,7 +98,9 @@ def decay(n, hl):
 
 FEATURES = ["연동종목 합성", "미국 시장", "반도체지수", "VIX 변화", "원/달러", "자기 전일"]
 TEST_DAYS = 60
-MIN_ROWS = 160
+MIN_ROWS = 160      # 이보다 짧으면 '신규 상장(신뢰도 낮음)' 모드: 축소 모형 + 대리 종목 혼합
+MIN_OWN = 40        # 이보다 짧으면 자체 모형 없이 대리 종목만
+IPO_SKIP = 5        # 상장 직후 거래일(공모가 대비 급등락)은 학습에서 제외
 
 YAHOO = "https://{host}/v8/finance/chart/{sym}?range={rng}&interval={iv}&includePrePost=false"
 
@@ -564,17 +566,29 @@ class Engine:
                 last_us[s] = {"ret": r * 100, "date": d, "stale": d != sess}
         themes = self._themes(last_us)
 
-        stocks = []
+        stocks, young = [], []
         for c in codes:
             ser = K.get(c)
             if not ser:
                 continue
             try:
                 st = self._stock(c, ser, U, target, sess, fut, kr_open)
-                if st:
+                if st and (st.get("needProxy") or st.get("young")):
+                    young.append(st)
+                elif st:
                     stocks.append(st)
             except Exception as e:  # noqa
                 self.src.errors.append(f"{c} model: {e}")
+        base_stocks = list(stocks)
+        for st in young:
+            try:
+                b = self._proxy_blend(st, K, base_stocks, target)
+                if b:
+                    stocks.append(b)
+                else:
+                    self.src.errors.append(f"{st['code']}: 기록 {st['n']}일, 대리 종목을 찾지 못함")
+            except Exception as e:  # noqa
+                self.src.errors.append(f"{st['code']} proxy: {e}")
         log = self._load_log()
         calib = self._calibrate(stocks, log, K, target)
         stocks.sort(key=lambda s: -s["pUp"])
@@ -628,10 +642,16 @@ class Engine:
                     row["us"][sym] = r
             if "^GSPC" in row["us"]:
                 rows.append(row)
+        if len(K.dates) < 500 and len(rows) > IPO_SKIP:   # 기록이 2년이 안 되면 신규 상장으로 보고 첫 며칠 제외
+            rows = rows[IPO_SKIP:]
         rows = rows[-480:]
-        if len(rows) < MIN_ROWS:
-            return None
-        train, test = rows[:-TEST_DAYS], rows[-TEST_DAYS:]
+        n_rows = len(rows)
+        if n_rows < MIN_OWN:
+            return {"code": code, "needProxy": True, "n": n_rows}
+        young = n_rows < MIN_ROWS
+        test_days = TEST_DAYS if n_rows >= 200 else max(15, n_rows // 4)
+        max_drv = 1 if young else 3
+        train, test = rows[:-test_days], rows[-test_days:]
 
         def select(rs):
             cand = []
@@ -655,7 +675,7 @@ class Engine:
                              "prior": prior, "stable": stable, "score": score, "r1": r1, "r2": r2,
                              "recent": rr, "decoupled": decoupled})
             cand.sort(key=lambda x: -x["score"])
-            top = [c for c in cand if c["corr"] > 0 and abs(c["t"]) > 2 and not c["decoupled"]][:3] or cand[:1]
+            top = [c for c in cand if c["corr"] > 0 and abs(c["t"]) > 2 and not c["decoupled"]][:max_drv] or cand[:1]
             return top, cand
 
         def feats(r, drivers, mkt_add=0.0):
@@ -749,6 +769,8 @@ class Engine:
                      "gap": (K.o[target] / K.c[kprev[-1]] - 1) * 100}
         skill = oos["skill"]
         grade = "A" if skill >= 4 and oos["acc"] >= 56 else "B" if skill >= 1 else "C"
+        if young:
+            grade = "N"
         return {
             "code": code, "name": KR_NAME.get(code, code), "themes": KR_THEME.get(code, []),
             "pUp": p_up * 100, "pGap": p_gap * 100, "pUpNoFut": sigmoid(predict(M_up, x0)) * 100,
@@ -760,8 +782,51 @@ class Engine:
             "intraday": intra, "today": today, "n": len(rows), "lastClose": K.c[kprev[-1]] if kprev else None,
             "decoupled": [{"sym": c["sym"], "name": c["name"], "corr": c["corr"], "recent": c["recent"]}
                           for c in cand if c["decoupled"]][:4],
-            "_oos": oos_samples,
+            "_oos": oos_samples, "young": {"n": n_rows} if young else None,
         }
+
+    # 신규 상장 종목: 한국 장에서 가장 같이 움직인 기존 종목(대리 종목)의 확률을 빌려 섞는다
+    def _proxy_blend(self, st, K, base_stocks, target):
+        ser = K[st["code"]]
+        n = st["n"]
+        best = None
+        mine = [d for d in ser.dates if d < target][1:]
+        for b in base_stocks:
+            bs = K.get(b["code"])
+            if not bs or b["code"] == st["code"]:
+                continue
+            xs, ys = [], []
+            for d in mine[-120:]:
+                rb, ra = bs.ret(d), ser.ret(d)
+                if rb is not None and ra is not None:
+                    xs.append(ra)
+                    ys.append(rb)
+            r, _, _ = corr_beta(xs, ys)
+            if len(xs) >= 20 and (best is None or r > best[0]):
+                best = (r, b, len(xs))
+        if not best:
+            return None
+        r, b, m = best
+        w = n / (n + MIN_ROWS) if not st.get("needProxy") else 0.0
+        info = {"n": n, "w": w * 100, "proxy": {"code": b["code"], "name": b["name"], "corr": r, "days": m}}
+        if st.get("needProxy"):
+            kprev = [d for d in ser.dates if d < target]
+            today = None
+            if target in ser.c and kprev:
+                today = {"ret": (ser.c[target] / ser.c[kprev[-1]] - 1) * 100, "gap": (ser.o[target] / ser.c[kprev[-1]] - 1) * 100}
+            st = {"code": st["code"], "name": KR_NAME.get(st["code"], st["code"]), "themes": KR_THEME.get(st["code"], []),
+                  "pUp": b["pUp"], "pGap": b["pGap"], "pUpNoFut": b["pUpNoFut"], "expRet": b["expRet"], "expGap": b["expGap"],
+                  "drivers": b["drivers"], "themeChecks": [], "contrib": b["contrib"],
+                  "oos": {"n": 0, "acc": None, "gapAcc": None, "naive": None, "brier": None, "skill": 0.0,
+                          "hiN": 0, "hiAcc": None, "halfLife": None},
+                  "grade": "N", "cond": [], "condNow": None, "intraday": {"n": 0, "avg": None, "fadePct": None},
+                  "today": today, "n": n, "lastClose": ser.c[kprev[-1]] if kprev else None, "decoupled": [],
+                  "_oos": {"up": [], "gap": [], "dates": []}}
+        else:
+            for k in ("pUp", "pGap", "pUpNoFut", "expRet", "expGap"):
+                st[k] = w * st[k] + (1 - w) * b[k]
+        st["young"] = info
+        return st
 
     # ------------------------------------------------------------ 예측 기록 · 자기 교정
     def _log_path(self):

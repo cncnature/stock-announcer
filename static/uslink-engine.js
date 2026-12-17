@@ -56,7 +56,7 @@ const KR_NAME = {}, KR_THEME = {};
 for (const [c, n, t] of KR_UNIVERSE) { KR_NAME[c] = n; KR_THEME[c] = t; }
 const FEATURES = ["연동종목 합성", "미국 시장", "반도체지수", "VIX 변화", "원/달러", "자기 전일"];
 const HALF_LIVES = [null, 250, 120];
-const TEST_DAYS = 60, MIN_ROWS = 160;
+const TEST_DAYS = 60, MIN_ROWS = 160, MIN_OWN = 40, IPO_SKIP = 5;   // 160일 미만 = 신규 상장 모드(축소 모형 + 대리 종목 혼합)
 
 // ---------------------------------------------------------------- 수학
 function solve(A, b) {
@@ -300,11 +300,16 @@ class Engine {
       if (r != null) lastUs[s] = { ret: r * 100, date: d, stale: d !== sess };
     }
     const themes = this.themes(lastUs);
-    const stocks = [];
+    const stocks = [], young = [];
     for (const c of codes) {
       if (!K[c]) continue;
-      try { const st = this.stock(c, K[c], U, target, sess, fut); if (st) stocks.push(st); }
+      try { const st = this.stock(c, K[c], U, target, sess, fut); if (st && (st.needProxy || st.young)) young.push(st); else if (st) stocks.push(st); }
       catch (e) { this.src.errors.push(`${c} model: ${e.message}`); }
+    }
+    const baseStocks = [...stocks];
+    for (const st of young) {
+      try { const b = this.proxyBlend(st, K, baseStocks, target); if (b) stocks.push(b); else this.src.errors.push(`${st.code}: 기록 ${st.n}일, 대리 종목을 찾지 못함`); }
+      catch (e) { this.src.errors.push(`${st.code} proxy: ${e.message}`); }
     }
     const log = this.demo ? {} : this.loadLog();
     const calib = this.calibrate(stocks, log, K, target);
@@ -348,9 +353,14 @@ class Engine {
       for (const [sym, ser] of Object.entries(U)) { const r = s in ser.c ? ser.ret(s) : null; if (r != null) row.us[sym] = r; }
       if ("^GSPC" in row.us) rows.push(row);
     }
+    if (K.dates.length < 500 && rows.length > IPO_SKIP) rows = rows.slice(IPO_SKIP);   // 신규 상장 직후 며칠 제외
     rows = rows.slice(-480);
-    if (rows.length < MIN_ROWS) return null;
-    const train = rows.slice(0, -TEST_DAYS), test = rows.slice(-TEST_DAYS);
+    const nRows = rows.length;
+    if (nRows < MIN_OWN) return { code, needProxy: true, n: nRows };
+    const young = nRows < MIN_ROWS;
+    const testDays = nRows >= 200 ? TEST_DAYS : Math.max(15, Math.floor(nRows / 4));
+    const maxDrv = young ? 1 : 3;
+    const train = rows.slice(0, -testDays), test = rows.slice(-testDays);
     const kth = KR_THEME[code] || [];
     const fz = v => Math.atanh(Math.max(-.999, Math.min(.999, v)));
 
@@ -369,7 +379,7 @@ class Engine {
         cand.push({ sym, name: US_TICKERS[sym][0], corr: r, beta, t, prior, stable, score, r1, r2, recent: rr, decoupled });
       }
       cand.sort((a, b) => b.score - a.score);
-      let top = cand.filter(c => c.corr > 0 && Math.abs(c.t) > 2 && !c.decoupled).slice(0, 3);
+      let top = cand.filter(c => c.corr > 0 && Math.abs(c.t) > 2 && !c.decoupled).slice(0, maxDrv);
       if (!top.length) top = cand.slice(0, 1);
       return [top, cand];
     };
@@ -433,7 +443,7 @@ class Engine {
     const intraday = { n: gu.length, avg: gu.length ? gu.reduce((a, v) => a + v, 0) / gu.length * 100 : null,
       fadePct: gu.length ? gu.filter(v => v < 0).length / gu.length * 100 : null };
     const today = (target in K.c && L) ? { ret: (K.c[target] / K.c[kprev[L - 1]] - 1) * 100, gap: (K.o[target] / K.c[kprev[L - 1]] - 1) * 100 } : null;
-    const grade = oos.skill >= 4 && oos.acc >= 56 ? "A" : oos.skill >= 1 ? "B" : "C";
+    const grade = young ? "N" : oos.skill >= 4 && oos.acc >= 56 ? "A" : oos.skill >= 1 ? "B" : "C";
     return {
       code, name: KR_NAME[code] || code, themes: kth, pUp: pUp * 100, pGap: pGap * 100, pUpNoFut: sigmoid(predict(Mup, x0)) * 100,
       expRet: predict(Lcl, x), expGap: predict(Lgap, x),
@@ -442,8 +452,39 @@ class Engine {
       condNow: nowUs[top.sym] != null ? nowUs[top.sym] * 100 : null, intraday, today, n: rows.length,
       lastClose: L ? K.c[kprev[L - 1]] : null,
       decoupled: cand.filter(c => c.decoupled).slice(0, 4).map(c => ({ sym: c.sym, name: c.name, corr: c.corr, recent: c.recent })),
-      _oos: oosSamples,
+      _oos: oosSamples, young: young ? { n: nRows } : null,
     };
+  }
+
+  // 신규 상장 종목: 한국 장에서 가장 같이 움직인 기존 종목(대리 종목)의 확률을 빌려 섞는다
+  proxyBlend(st, K, baseStocks, target) {
+    const ser = K[st.code], n = st.n;
+    const mine = ser.dates.filter(d => d < target).slice(1);
+    let best = null;
+    for (const b of baseStocks) {
+      const bs = K[b.code]; if (!bs || b.code === st.code) continue;
+      const xs = [], ys = [];
+      for (const d of mine.slice(-120)) { const rb = bs.ret(d), ra = ser.ret(d); if (rb != null && ra != null) { xs.push(ra); ys.push(rb); } }
+      const [r] = corrBeta(xs, ys);
+      if (xs.length >= 20 && (!best || r > best[0])) best = [r, b, xs.length];
+    }
+    if (!best) return null;
+    const [r, b, m] = best, w = st.needProxy ? 0 : n / (n + MIN_ROWS);
+    const info = { n, w: w * 100, proxy: { code: b.code, name: b.name, corr: r, days: m } };
+    if (st.needProxy) {
+      const kprev = ser.dates.filter(d => d < target), L = kprev.length;
+      const today = (target in ser.c && L) ? { ret: (ser.c[target] / ser.c[kprev[L - 1]] - 1) * 100, gap: (ser.o[target] / ser.c[kprev[L - 1]] - 1) * 100 } : null;
+      st = { code: st.code, name: KR_NAME[st.code] || st.code, themes: KR_THEME[st.code] || [],
+        pUp: b.pUp, pGap: b.pGap, pUpNoFut: b.pUpNoFut, expRet: b.expRet, expGap: b.expGap,
+        drivers: b.drivers, themeChecks: [], contrib: b.contrib,
+        oos: { n: 0, acc: null, gapAcc: null, naive: null, brier: null, skill: 0, hiN: 0, hiAcc: null, halfLife: null },
+        grade: "N", cond: [], condNow: null, intraday: { n: 0, avg: null, fadePct: null },
+        today, n, lastClose: L ? ser.c[kprev[L - 1]] : null, decoupled: [], _oos: { up: [], gap: [], dates: [] } };
+    } else {
+      for (const k of ["pUp", "pGap", "pUpNoFut", "expRet", "expGap"]) st[k] = w * st[k] + (1 - w) * b[k];
+    }
+    st.young = info;
+    return st;
   }
 
   outcome(ser, d) {

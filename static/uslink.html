@@ -65,6 +65,8 @@ tbody tr{cursor:pointer}tbody tr:hover{background:var(--panel2)}tbody tr.sel{bac
 .pbar .t i{position:absolute;top:0;bottom:0;border-radius:4px}
 .pbar .t:after{content:"";position:absolute;left:50%;top:-2px;bottom:-2px;width:1px;background:var(--line2)}
 .grade{display:inline-block;width:20px;height:20px;line-height:20px;border-radius:6px;text-align:center;font-weight:800;font-size:11.5px}
+.gN{background:rgba(245,159,69,.15);color:var(--warn)}
+.newb{display:inline-block;font-size:9.5px;padding:0 5px;border-radius:4px;background:rgba(245,159,69,.15);color:var(--warn);margin-left:5px;vertical-align:2px}
 .gA{background:rgba(60,207,145,.16);color:var(--ok)}.gB{background:rgba(245,196,81,.14);color:var(--accent)}.gC{background:var(--panel2);color:var(--dim)}
 .drv{font-size:11.5px}.drv span{margin-left:4px}
 /* 내 종목 */
@@ -274,12 +276,12 @@ function table(d){
     const today=s.today?`<span class="num ${cls(s.today.ret)}">${f2(s.today.ret)}%</span>`:'<span class="dim">-</span>';
     return `<tr data-code="${s.code}" class="${st.sel===s.code?"sel":""}">
       <td class="num muted">${s.rank}</td>
-      <td class="l nm"><b>${esc(s.name)}</b>${d.mine.includes(s.code)?'<span class="mine">내 종목</span>':""}<small>${s.code} · ${s.themes.map(t=>d.themeNames[t]).join(", ")||"테마 미지정"}</small></td>
+      <td class="l nm"><b>${esc(s.name)}</b>${d.mine.includes(s.code)?'<span class="mine">내 종목</span>':""}${s.young?`<span class="newb" title="상장 ${s.young.n}거래일 · 신뢰도 낮음">신규</span>`:""}<small>${s.code} · ${s.themes.map(t=>d.themeNames[t]).join(", ")||"테마 미지정"}</small></td>
       <td>${pbar(s.pUp)}</td>
       <td class="num ${s.pGap>=50?"up":"down"}">${s.pGap.toFixed(0)}%</td>
       <td class="num ${cls(s.expRet)}">${f2(s.expRet)}%</td>
       <td class="l drv">${s.drivers.slice(0,2).map(x=>`${esc(x.name)}<span class="num ${cls(x.ret)}">${f1(x.ret)}</span>`).join(" · ")}</td>
-      <td><span class="grade g${s.grade}" title="표본 외 검증 등급">${s.grade}</span></td>
+      <td><span class="grade g${s.grade}" title="${s.grade==="N"?"신규 상장: 기록이 짧아 신뢰도 낮음":"표본 외 검증 등급"}">${s.grade}</span></td>
       <td class="num">${pct(s.oos.acc)}</td>
       <td>${today}</td></tr>`;}).join("");
   const tabs=[["all","상승 확률 순"],["gap","갭 상승 순"],["down","하락 주의"],["mine",`내 종목 ${d.mine.length}`]];
@@ -333,6 +335,11 @@ function detail(d){
          <div class="num" style="font-size:12.5px">예상 갭 <b class="${cls(s.expGap)}">${f2(s.expGap)}%</b> · 종가 <b class="${cls(s.expRet)}">${f2(s.expRet)}%</b></div>
          <div class="dim" style="font-size:11px">${futNote}</div>
          ${s.pUpRaw!=null&&Math.abs(s.pUp-s.pUpRaw)>=0.5?`<div class="dim" style="font-size:11px">자기 교정: 모형 ${s.pUpRaw.toFixed(0)}% → <b style="color:var(--accent)">${s.pUp.toFixed(0)}%</b></div>`:""}</div></div>
+       ${s.young?`<div class="box" style="border-color:rgba(245,159,69,.45);background:rgba(245,159,69,.07);padding:9px 10px">
+         <div style="color:var(--warn);font-weight:700;font-size:12.5px">신규 상장 · 신뢰도 낮음</div>
+         <div style="font-size:12px;margin-top:3px">학습할 기록이 ${s.young.n}거래일뿐이라(보통 160일 이상) ${s.young.w>0?`자체 모형 ${s.young.w.toFixed(0)}%에`:"자체 모형 없이"}
+           한국 장에서 가장 같이 움직인 <b>${esc(s.young.proxy.name)}</b>(최근 ${s.young.proxy.days}일 상관 ${s.young.proxy.corr.toFixed(2)})의 확률을 ${(100-s.young.w).toFixed(0)}% 섞었습니다.
+           기록이 쌓일수록 자체 모형 비중이 자동으로 커집니다.</div></div>`:""}
        <div><h4>왜 이 확률인가 <span class="dim" style="font-weight:400">(로지스틱 기여도, +는 올림)</span></h4><div class="contrib">${contrib}</div></div>
        <div><h4>표본 외 검증 <span class="grade g${s.grade}">${s.grade}</span></h4>
          <div class="kv"><span>방향 적중률 (최근 ${o.n}일)</span><b class="num">${pct(o.acc)}</b></div>
@@ -348,12 +355,12 @@ function detail(d){
        <table class="mini"><thead><tr><th>미국 종목</th><th>상관</th><th>베타</th><th>t</th><th>안정성</th><th>어젯밤</th></tr></thead><tbody>${drv}</tbody></table>
        <div class="dim" style="font-size:11px;margin-top:4px">행을 누르면 오른쪽 산점도가 그 종목으로 바뀝니다. |t|&gt;2 면 우연일 가능성이 낮다는 뜻입니다.</div></div>
        <div><h4>${esc(top.name)} 어젯밤 등락 구간별 다음날 ${esc(s.name)}</h4>
-       <table class="mini"><thead><tr><th>${esc(top.name)} 등락</th><th>일수</th><th>갭↑</th><th>종가↑</th><th>평균</th></tr></thead><tbody>${cond}</tbody></table></div>
+       ${cond?`<table class="mini"><thead><tr><th>${esc(top.name)} 등락</th><th>일수</th><th>갭↑</th><th>종가↑</th><th>평균</th></tr></thead><tbody>${cond}</tbody></table>`:'<div class="dim" style="font-size:12px">기록이 짧아 구간별 표를 만들지 않았습니다.</div>'}</div>
        <div><h4>테마 연관 검증</h4>${checks}</div>
        ${(s.decoupled||[]).length?`<div><h4>연동 해제 감지 <span class="dim" style="font-weight:400">(최근 60일 상관이 크게 꺾여 제외)</span></h4>${s.decoupled.map(x=>`<div class="kv"><span>${esc(x.name)} <span class="dim">${x.sym}</span></span><span class="num">2년 ${x.corr.toFixed(2)} → 최근 <span class="${cls(x.recent)}">${x.recent.toFixed(2)}</span></span></div>`).join("")}</div>`:""}
        <div><h4>갭 상승일 장중 흐름</h4><div class="kv"><span>시가 +0.5% 이상 출발 ${it.n}일 중 시가보다 낮게 끝난 비율</span><b class="num">${pct(it.fadePct)}</b></div>
          <div class="kv"><span>시가→종가 평균</span><span class="num ${cls(it.avg)}">${f2(it.avg)}%</span></div>
-         <div class="dim" style="font-size:11px">${it.fadePct>55?"갭 상승 뒤 밀리는 경향이 있어 시초가 추격 매수는 불리했습니다.":it.fadePct!=null&&it.fadePct<45?"갭 상승 뒤에도 장중 더 오른 날이 많았습니다.":"갭 이후 장중 방향은 반반이었습니다."}</div></div>
+         <div class="dim" style="font-size:11px">${it.fadePct==null?"기록이 부족합니다.":it.fadePct>55?"갭 상승 뒤 밀리는 경향이 있어 시초가 추격 매수는 불리했습니다.":it.fadePct!=null&&it.fadePct<45?"갭 상승 뒤에도 장중 더 오른 날이 많았습니다.":"갭 이후 장중 방향은 반반이었습니다."}</div></div>
      </div>
      <div class="box" style="align-content:start;display:grid;gap:10px"><h4 id="pairTitle">산점도</h4><div id="pairChart" style="min-height:250px"></div><div id="rollChart"></div></div>
    </div></div>`;
