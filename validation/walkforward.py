@@ -98,10 +98,13 @@ def predict_one(eng, code, K, Ut, T, U):
     hist = [K.c[kd[j]] / K.c[kd[j - 1]] - 1 for j in range(max(1, i - BASE_WIN), i)]
     bp = sum(1 for r in hist if r > 0) / len(hist) if hist else 0.5
     o = K.o.get(T) or 0
+    sp = Ut["^GSPC"].ret(sess) if sess else None      # 어젯밤 S&P500 등락 (잘린 자료에서 읽음)
     return {"T": T, "code": code, "p": st["pUp"] / 100, "pg": st["pGap"] / 100, "bp": bp,
             "y": 1 if K.c[T] / K.c[prev] - 1 > 0 else 0,
             "yg": 1 if (o / K.c[prev] - 1 > 0) else 0,
-            "intra": (K.c[T] / o - 1) if o else 0.0, "grade": st["grade"], "n": st["n"]}
+            "gapr": (o / K.c[prev] - 1) if o else 0.0, "ret": K.c[T] / K.c[prev] - 1,
+            "intra": (K.c[T] / o - 1) if o else 0.0, "grade": st["grade"], "n": st["n"],
+            "sp": sp, "skill": st["oos"]["skill"], "oacc": st["oos"]["acc"]}
 
 
 def task(T):
@@ -188,13 +191,82 @@ def mean(xs):
     return sum(xs) / len(xs) if xs else None
 
 
+def block_boot_pooled(units, rnd, alpha):
+    """units: 날짜별 (그룹1 적중 합, 그룹1 건수, 그룹2 적중 합, 그룹2 건수). 날짜를 블록으로 다시 뽑아
+    '그룹1 적중률 − 그룹2 적중률'(건수 가중)의 분포를 만든다. 날짜별 차이의 평균보다 작은 묶음의 잡음에 덜 흔들린다."""
+    n = len(units)
+    if n < 2 * BLOCK:
+        return None
+    tot = [sum(u[i] for u in units) for i in range(4)]
+    if tot[1] == 0 or tot[3] == 0:
+        return None
+    stats = []
+    nb = math.ceil(n / BLOCK)
+    for _ in range(BOOT):
+        acc = [0, 0, 0, 0]
+        for _b in range(nb):
+            st = rnd.randrange(0, n - BLOCK + 1)
+            for u in units[st:st + BLOCK]:
+                for i in range(4):
+                    acc[i] += u[i]
+        if acc[1] and acc[3]:
+            stats.append((acc[0] / acc[1] - acc[2] / acc[3]) * 100)
+    if len(stats) < BOOT // 2:
+        return None
+    stats.sort()
+    k = len(stats)
+    return {"mean": (tot[0] / tot[1] - tot[2] / tot[3]) * 100, "lo": stats[int(alpha * k)],
+            "hi": stats[min(k - 1, int((1 - alpha) * k))], "n": n}
+
+
+def sep_test(by_d, pred, rnd, alpha):
+    """pred(r) 가 True 인 묶음과 False 인 묶음의 적중률 차이. pred 가 None 이면 그 관측은 제외. 날짜 단위 블록 부트스트랩."""
+    units, n1, n2, s1, s2 = [], 0, 0, 0.0, 0.0
+    for d in sorted(by_d):
+        u = [0.0, 0, 0.0, 0]
+        for r in by_d[d]:
+            v = pred(r)
+            if v is None:
+                continue
+            h = 1.0 if (r["p"] > .5) == (r["y"] == 1) else 0.0
+            if v:
+                u[0] += h
+                u[1] += 1
+            else:
+                u[2] += h
+                u[3] += 1
+        units.append(tuple(u))
+        s1, n1, s2, n2 = s1 + u[0], n1 + u[1], s2 + u[2], n2 + u[3]
+    return {"share": n1 / max(1, n1 + n2) * 100, "acc1": s1 / n1 * 100 if n1 else None,
+            "acc2": s2 / n2 * 100 if n2 else None, "n1": n1, "n2": n2,
+            "test": block_boot_pooled(units, rnd, alpha)}
+
+
+# 규칙 비교의 단측 유의수준. 잡음만 있는 합성 기록 300회로 점검했을 때 명목 0.0125 는 실제 거짓 양성이 약 3% 였다
+# (예측일 60일·작은 묶음에서 백분위 부트스트랩이 느슨함). 더 엄격한 값으로 보정해 둔다.
+RULE_ALPHA = 0.004
+
+RULES = (
+    ("엔진 등급 A·B  vs  C", lambda r: (r["grade"] in ("A", "B")) if r["grade"] in ("A", "B", "C") else None),
+    ("엔진 표본 외 Brier 이득 > 0  vs  ≤ 0", lambda r: r["skill"] > 0),
+    ("확신도 |p−0.5| ≥ 0.10  vs  미만", lambda r: abs(r["p"] - .5) >= .10),
+    ("종목 자체 최근 적중률(직전 20회) ≥ 55%  vs  미만", lambda r: None if r.get("trk") is None else r["trk"] >= .55),
+)
+
+
 def analyse(recs):
     by_d = {}
     for r in recs:
         by_d.setdefault(r["T"], []).append(r)
     dates = sorted(by_d)
     hit = lambda p, y, thr=.5: (p > thr) == (y == 1)  # noqa: E731
-    acc_diff, brier_gain, grade_sep = [], [], []
+    # 종목별 '직전 예측들의 적중률' — 같은 종목의 이전 예측일 결과만 사용(그 결과는 이미 알려진 값)
+    hist = {}
+    for r in sorted(recs, key=lambda r: r["T"]):
+        h = hist.setdefault(r["code"], [])
+        r["trk"] = (sum(h[-20:]) / len(h[-20:])) if len(h) >= 8 else None
+        h.append(1.0 if hit(r["p"], r["y"]) else 0.0)
+    acc_diff, brier_gain, grade_sep, spx_diff = [], [], [], []
     for d in dates:
         rs = by_d[d]
         m = mean([1.0 if hit(r["p"], r["y"]) else 0.0 for r in rs])
@@ -207,32 +279,58 @@ def analyse(recs):
         cc = [1.0 if hit(r["p"], r["y"]) else 0.0 for r in rs if r["grade"] == "C"]
         if ab and cc:
             grade_sep.append((mean(ab) - mean(cc)) * 100)
+        sp = [r for r in rs if r.get("sp") is not None]
+        if sp:
+            ms = mean([1.0 if hit(r["p"], r["y"]) else 0.0 for r in sp])
+            bs = mean([1.0 if (r["sp"] > 0) == (r["y"] == 1) else 0.0 for r in sp])   # 'S&P 가 올랐으면 오른다' 단독 규칙
+            spx_diff.append((ms - bs) * 100)
     rnd = random.Random(20261221)
-    out = {"nDates": len(dates), "nObs": len(recs),
+    spx_acc = [1.0 if (r["sp"] > 0) == (r["y"] == 1) else 0.0 for r in recs if r.get("sp") is not None]
+    up_share = mean([r["y"] for r in recs]) * 100
+    out = {"nDates": len(dates), "nObs": len(recs), "upShare": up_share,
            "acc": mean([1.0 if hit(r["p"], r["y"]) else 0.0 for r in recs]) * 100,
            "accBase": mean([1.0 if (r["bp"] >= .5) == (r["y"] == 1) else 0.0 for r in recs]) * 100,
+           "accSpx": mean(spx_acc) * 100 if spx_acc else None,
            "gapAcc": mean([1.0 if hit(r["pg"], r["yg"]) else 0.0 for r in recs]) * 100,
            "tests": {
                "accLift": block_boot_lower(acc_diff, rnd),
                "brierGain": block_boot_lower(brier_gain, rnd),
-               "gradeSep": block_boot_lower(grade_sep, rnd)}}
+               "gradeSep": block_boot_lower(grade_sep, rnd),
+               "accVsSpx": block_boot_lower(spx_diff, rnd, 0.05 / 4)}}
     g = {}
     for r in recs:
         g.setdefault(r["grade"], []).append(r)
     out["grades"] = {k: {"n": len(v), "share": len(v) / len(recs) * 100,
                          "acc": mean([1.0 if hit(r["p"], r["y"]) else 0.0 for r in v]) * 100} for k, v in sorted(g.items())}
+    out["rules"] = [dict(name=nm, **sep_test(by_d, fn, rnd, RULE_ALPHA)) for nm, fn in RULES]
     rows = []
+    a_net = 0.05 / len(THRESHOLDS)
+    dec = lambda g: ({"gap": mean([r["gapr"] for r in g]) * 100, "intra": mean([r["intra"] for r in g]) * 100,  # noqa: E731
+                      "ret": mean([r["ret"] for r in g]) * 100} if g else None)
     for t in THRESHOLDS:
         sel = [r for r in recs if abs(r["p"] - .5) >= t]
         if not sel:
             continue
-        longs = [r["intra"] for r in sel if r["p"] > .5 + t]
+        longs = [r for r in sel if r["p"] > .5 + t]
+        shorts = [r for r in sel if r["p"] < .5 - t]
+
+        def net_series(side):
+            ser = []
+            for d in dates:
+                gg = [r["intra"] for r in by_d[d] if (r["p"] > .5 + t if side > 0 else r["p"] < .5 - t)]
+                if gg:
+                    ser.append((side * mean(gg) - COST) * 100)
+            return ser
+        nl, ns = block_boot_lower(net_series(1), rnd, a_net), block_boot_lower(net_series(-1), rnd, a_net)
         rows.append({"t": t, "cover": len(sel) / len(recs) * 100,
                      "acc": mean([1.0 if hit(r["p"], r["y"]) else 0.0 for r in sel]) * 100,
                      "base": mean([1.0 if (r["bp"] >= .5) == (r["y"] == 1) else 0.0 for r in sel]) * 100,
                      "nLong": len(longs),
-                     "gross": mean(longs) * 100 if longs else None,
-                     "net": (mean(longs) - COST) * 100 if longs else None})
+                     "gross": mean([r["intra"] for r in longs]) * 100 if longs else None,
+                     "net": nl["mean"] if nl else ((mean([r["intra"] for r in longs]) - COST) * 100 if longs else None),
+                     "netLo": nl["lo"] if nl else None,
+                     "nShort": len(shorts), "shortNet": ns["mean"] if ns else None, "shortLo": ns["lo"] if ns else None,
+                     "longDec": dec(longs), "shortDec": dec(shorts)})
     out["abstain"] = rows
     return out
 
@@ -311,11 +409,12 @@ def render(results, args):
             L.append(f"  - {d}")
         L.append(f"  - 참고: 미래가 섞인 전체 자료를 그대로 넘겼을 때 결과가 달라진 건수 {a['pit']['fullDiff']}/{a['pit']['fullN']}. 엔진의 신규 상장 판정(기록 500일 미만이면 처음 5일 제외)이 전체 기록 길이를 쓰기 때문입니다. 운영에서는 미래 자료가 없어 무해하지만 백테스트에서는 이 하네스처럼 잘라서 넘겨야 합니다.")
         L.append("")
-        L.append(f"방향 적중률 {f(a['acc'])}% / 기준선 {f(a['accBase'])}% / 시가 갭 방향 {f(a['gapAcc'])}%\n")
+        L.append(f"방향 적중률 {f(a['acc'])}% / 기준선 {f(a['accBase'])}% / S&P 단독 규칙 {f(a.get('accSpx'))}% / 시가 갭 방향 {f(a['gapAcc'])}% (이 기간 실제 상승일 비율 {f(a.get('upShare'), 1)}%)\n")
         L.append("| 시험 | 평균 | 단측 하한(보정) | 판정 |\n|---|---|---|---|")
-        names = {"accLift": "적중률 − 기준선 (%p)", "brierGain": "Brier 이득 (%)", "gradeSep": "A·B 등급 − C 등급 적중률 (%p)"}
-        for k in ("accLift", "brierGain", "gradeSep"):
-            t = a["tests"][k]
+        names = {"accLift": "적중률 − 기준선(직전 250일 다수 방향) (%p)", "brierGain": "Brier 이득 (%)", "gradeSep": "A·B 등급 − C 등급 적중률 (%p)",
+                 "accVsSpx": "적중률 − S&P 단독 규칙(어젯밤 S&P 가 오르면 오른다) (%p, 보정 0.05/4)"}
+        for k in ("accLift", "accVsSpx", "brierGain", "gradeSep"):
+            t = a["tests"].get(k)
             if t is None:
                 L.append(f"| {names[k]} | n/a | n/a | 표본 부족 |")
             else:
@@ -325,9 +424,28 @@ def render(results, args):
         for k, g in a["grades"].items():
             L.append(f"| {k} | {f(g['share'], 1)} | {f(g['acc'])} |")
         L.append("")
-        L.append("| 확신 컷(\\|p−0.5\\|≥) | 판단한 비율 % (나머지는 보류) | 적중률 % | 같은 날 기준선 % | 매수 건수 | 시가→종가 평균 % | 비용 뒤 % |\n|---|---|---|---|---|---|---|")
+        L.append("**① 확신 컷별: 보류 비율·적중률·비용 뒤 시가→종가 수익** (비용 뒤 하한 = 날짜 단위 부트스트랩, 컷 5개 보정 단측 0.01)\n")
+        L.append("| 확신 컷(\\|p−0.5\\|≥) | 판단 비율 % (나머지 보류) | 적중률 % | 같은 날 기준선 % | 매수 건수 | 비용 뒤 평균 % | 비용 뒤 하한 % | 판정 |\n|---|---|---|---|---|---|---|---|")
         for r in a["abstain"]:
-            L.append(f"| {r['t']:.2f} | {f(r['cover'], 1)} | {f(r['acc'])} | {f(r['base'])} | {r['nLong']} | {f(r['gross'], 3, True)} | {f(r['net'], 3, True)} |")
+            ok = "하한>0" if (r["netLo"] is not None and r["netLo"] > 0) else "입증 못함"
+            L.append(f"| {r['t']:.2f} | {f(r['cover'], 1)} | {f(r['acc'])} | {f(r['base'])} | {r['nLong']} | {f(r['net'], 3, True)} | {f(r['netLo'], 3, True)} | {ok} |")
+        L.append("")
+        L.append("**② 갭(전일 종가→시가)과 장중(시가→종가) 분해** — 신호가 어디에 있는지. 매수 = 확률이 컷 이상으로 높은 묶음, 매도(이론) = 확률이 컷 이상으로 낮은 묶음\n")
+        L.append("| 컷 | 묶음 | 건수 | 갭 평균 % | 장중 평균 % | 종가 기준 평균 % | 비용 뒤 평균 % | 비용 뒤 하한 % |\n|---|---|---|---|---|---|---|---|")
+        for r in a["abstain"]:
+            for nm, dd, n, net, lo in (("매수", r["longDec"], r["nLong"], r["net"], r["netLo"]),
+                                      ("매도(이론)", r["shortDec"], r["nShort"], r["shortNet"], r["shortLo"])):
+                if dd:
+                    L.append(f"| {r['t']:.2f} | {nm} | {n} | {f(dd['gap'], 3, True)} | {f(dd['intra'], 3, True)} | {f(dd['ret'], 3, True)} | {f(net, 3, True)} | {f(lo, 3, True)} |")
+        L.append("\n> 갭 평균이 크고 장중 평균이 0 이하라면 신호가 시가에 이미 반영된 것입니다. 시가에 사는 전략은 이미 오른 가격에 사는 셈입니다. 국내 개인의 공매도는 제한적이므로 '매도(이론)'은 비용 포함 참고치일 뿐입니다.\n")
+        L.append("**③ 등급·신뢰 규칙 비교** — 어떤 규칙이 실제로 '맞히는 날'과 '못 맞히는 날'을 가르는가 (날짜 단위 블록 부트스트랩, 규칙 4개를 함께 보며 모의 점검으로 보정한 단측 0.004)\n")
+        L.append("| 규칙 | 앞 묶음 비중 % | 앞 묶음 적중 % | 뒤 묶음 적중 % | 차이 평균 %p | 차이 하한 %p | 판정 |\n|---|---|---|---|---|---|---|")
+        for ru in a["rules"]:
+            t = ru["test"]
+            if t is None or ru["acc1"] is None or ru["acc2"] is None:
+                L.append(f"| {ru['name']} | {f(ru['share'], 1)} | {f(ru['acc1'])} | {f(ru['acc2'])} | n/a | n/a | 표본 부족 |")
+            else:
+                L.append(f"| {ru['name']} | {f(ru['share'], 1)} | {f(ru['acc1'])} | {f(ru['acc2'])} | {f(t['mean'], 2, True)} | {f(t['lo'], 2, True)} | {'가려냄' if t['lo'] > 0 else '못 가려냄'} |")
         L.append("")
         if sig:
             L.append(f"**종합**: {'통과' if v['pass'] else '미통과'} — 적중률 우위와 Brier 이득의 하한이 모두 0을 넘어야 통과.\n")
