@@ -79,6 +79,57 @@ def poison(ser, frm, k=3.0):
 
 
 # ---------------------------------------------------------------- 한 날짜·한 종목
+def ols(X, y):
+    """최소제곱 (정규방정식, 가우스 소거). X 의 첫 열은 상수항 1."""
+    k = len(X[0])
+    A = [[sum(r[i] * r[j] for r in X) + (1e-9 if i == j else 0.0) for j in range(k)] for i in range(k)]
+    b = [sum(r[i] * v for r, v in zip(X, y)) for i in range(k)]
+    for c in range(k):
+        m = max(range(c, k), key=lambda r: abs(A[r][c]))
+        A[c], A[m], b[c], b[m] = A[m], A[c], b[m], b[c]
+        for r in range(c + 1, k):
+            f_ = A[r][c] / A[c][c]
+            for j in range(c, k):
+                A[r][j] -= f_ * A[c][j]
+            b[r] -= f_ * b[c]
+    w = [0.0] * k
+    for c in range(k - 1, -1, -1):
+        w[c] = (b[c] - sum(A[c][j] * w[j] for j in range(c + 1, k))) / A[c][c]
+    return w
+
+
+def beta_baselines(Kt, Ut, sess, win=250):
+    """종목별 단순 베타 기준선(그날 아침까지의 자료만 사용). 반환: 갭·종가 수익률 예측(%)
+       1요인 = 어젯밤 S&P 등락만, 2요인 = S&P + 필라델피아 반도체지수. 직전 win 거래일 최소제곱."""
+    spx, sox = Ut.get("^GSPC"), Ut.get("^SOX")
+    if not spx or not sox or not sess:
+        return None
+    kd = Kt.dates
+    rows = []
+    for i in range(max(1, len(kd) - win), len(kd)):
+        d, pv = kd[i], kd[i - 1]
+        ss = spx.last_before(d)
+        a = spx.ret(ss) if ss else None
+        b = sox.ret(ss) if ss else None
+        o = Kt.o.get(d) or 0
+        if a is None or b is None or not o or not Kt.c.get(pv):
+            continue
+        rows.append((a, b, (o / Kt.c[pv] - 1) * 100, (Kt.c[d] / Kt.c[pv] - 1) * 100))
+    if len(rows) < 60:
+        return None
+    aT, bT = spx.ret(sess), sox.ret(sess)
+    if aT is None or bT is None:
+        return None
+    out = {"sox": bT}
+    for nm, col in (("g", 2), ("r", 3)):
+        y = [r[col] for r in rows]
+        w1 = ols([[1.0, r[0]] for r in rows], y)
+        w2 = ols([[1.0, r[0], r[1]] for r in rows], y)
+        out["b1" + nm] = w1[0] + w1[1] * aT
+        out["b2" + nm] = w2[0] + w2[1] * aT + w2[2] * bT
+    return out
+
+
 def predict_one(eng, code, K, Ut, T, U):
     """T(한국 거래일) 아침까지의 자료로 예측하고 실제 결과를 붙여 돌려준다. 계산 불가면 None.
     엔진에는 항상 'T 이전 자료만 잘라 낸 것'(Kt, Ut)을 넘긴다 = 실제 운영 때와 같은 조건.
@@ -92,9 +143,11 @@ def predict_one(eng, code, K, Ut, T, U):
         return None
     prev = kd[i - 1]
     sess = U["^GSPC"].last_before(T)
-    st = eng._stock(code, trunc(K, T), Ut, T, sess, 0.0, False)
+    Kt = trunc(K, T)
+    st = eng._stock(code, Kt, Ut, T, sess, 0.0, False)
     if not st or st.get("needProxy") or st.get("young"):
         return None
+    bb = beta_baselines(Kt, Ut, sess) or {}
     hist = [K.c[kd[j]] / K.c[kd[j - 1]] - 1 for j in range(max(1, i - BASE_WIN), i)]
     bp = sum(1 for r in hist if r > 0) / len(hist) if hist else 0.5
     o = K.o.get(T) or 0
@@ -104,7 +157,9 @@ def predict_one(eng, code, K, Ut, T, U):
             "yg": 1 if (o / K.c[prev] - 1 > 0) else 0,
             "gapr": (o / K.c[prev] - 1) if o else 0.0, "ret": K.c[T] / K.c[prev] - 1,
             "intra": (K.c[T] / o - 1) if o else 0.0, "grade": st["grade"], "n": st["n"],
-            "sp": sp, "skill": st["oos"]["skill"], "oacc": st["oos"]["acc"]}
+            "sp": sp, "skill": st["oos"]["skill"], "oacc": st["oos"]["acc"],
+            "go": bool(o), "eg": st["expGap"], "er": st["expRet"], "semi": "semi" in uslink.KR_THEME.get(code, []),
+            "sox": bb.get("sox"), "b1g": bb.get("b1g"), "b1r": bb.get("b1r"), "b2g": bb.get("b2g"), "b2r": bb.get("b2r")}
 
 
 def task(T):
@@ -332,6 +387,130 @@ def analyse(recs):
                      "nShort": len(shorts), "shortNet": ns["mean"] if ns else None, "shortLo": ns["lo"] if ns else None,
                      "longDec": dec(longs), "shortDec": dec(shorts)})
     out["abstain"] = rows
+    out["mag"] = analyse_mag(recs)
+    return out
+
+
+def boot_units(units, rnd, alpha, stat):
+    """날짜별 합계 튜플 units → 블록 부트스트랩. stat(합계 튜플) → 값(또는 None). (평균, 단측 하한, 상한)"""
+    n = len(units)
+    if n < 2 * BLOCK:
+        return None
+    k = len(units[0])
+    tot = tuple(sum(u[i] for u in units) for i in range(k))
+    m = stat(tot)
+    if m is None:
+        return None
+    vals = []
+    nb = math.ceil(n / BLOCK)
+    for _ in range(BOOT):
+        acc = [0.0] * k
+        for _b in range(nb):
+            st_ = rnd.randrange(0, n - BLOCK + 1)
+            for u in units[st_:st_ + BLOCK]:
+                for i in range(k):
+                    acc[i] += u[i]
+        v = stat(tuple(acc))
+        if v is not None:
+            vals.append(v)
+    if len(vals) < BOOT // 2:
+        return None
+    vals.sort()
+    q = len(vals)
+    return {"mean": m, "lo": vals[int(alpha * q)], "hi": vals[min(q - 1, int((1 - alpha) * q))], "n": n}
+
+
+MAG_ALPHA = 0.05 / 4
+SUB_ALPHA = 0.05 / 3
+
+
+def skill_vs(recs, tgt, base, rnd, alpha):
+    """tgt: 'g'(갭) 또는 'r'(종가). 엔진 예측오차가 기준선(base='1'|'2')보다 작은지: 1 − 엔진오차/기준선오차 (%).
+       MSE(제곱오차)와 MAE(절대오차) 두 가지. 날짜 단위 블록 부트스트랩."""
+    ek, bk, ak = ("eg" if tgt == "g" else "er"), "b" + base + tgt, ("gapr" if tgt == "g" else "ret")
+    by_d = {}
+    for r in recs:
+        if r.get(bk) is None or (tgt == "g" and not r["go"]):
+            continue
+        by_d.setdefault(r["T"], []).append(r)
+    mse, mae = [], []
+    for d in sorted(by_d):
+        e2 = b2 = e1 = b1 = 0.0
+        for r in by_d[d]:
+            act = r[ak] * 100
+            ee, be = r[ek] - act, r[bk] - act
+            e2, b2, e1, b1 = e2 + ee * ee, b2 + be * be, e1 + abs(ee), b1 + abs(be)
+        mse.append((e2, b2))
+        mae.append((e1, b1))
+    st = lambda t: (1 - t[0] / t[1]) * 100 if t[1] else None  # noqa: E731
+    return {"mse": boot_units(mse, rnd, alpha, st), "mae": boot_units(mae, rnd, alpha, st),
+            "nObs": sum(len(v) for v in by_d.values())}
+
+
+def corr(xs, ys):
+    n = len(xs)
+    if n < 3:
+        return None
+    mx, my = sum(xs) / n, sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    syy = sum((y - my) ** 2 for y in ys)
+    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    return sxy / math.sqrt(sxx * syy) if sxx > 0 and syy > 0 else None
+
+
+def analyse_mag(recs):
+    rnd = random.Random(20261222)
+    out = {"main": [], "corr": {}, "subsets": [], "control": {}}
+    have = [r for r in recs if r.get("b2g") is not None]
+    if not have:
+        return None
+    for tgt, nm in (("g", "갭(전일 종가→시가)"), ("r", "종가(전일 종가→종가)")):
+        for base, bn in (("1", "S&P 1요인 베타"), ("2", "S&P+반도체지수 2요인 베타")):
+            out["main"].append({"target": nm, "base": bn, **skill_vs(have, tgt, base, rnd, MAG_ALPHA)})
+        ak = "gapr" if tgt == "g" else "ret"
+        sel = [r for r in have if (tgt == "r" or r["go"])]
+        out["corr"][nm] = {"엔진": corr([r["eg" if tgt == "g" else "er"] for r in sel], [r[ak] * 100 for r in sel]),
+                           "1요인": corr([r["b1" + tgt] for r in sel], [r[ak] * 100 for r in sel]),
+                           "2요인": corr([r["b2" + tgt] for r in sel], [r[ak] * 100 for r in sel])}
+    subs = (("전체", lambda r: True),
+            ("반도체지수가 크게 움직인 날 (|SOX| ≥ 2%)", lambda r: r["sox"] is not None and abs(r["sox"]) >= .02),
+            ("반도체 종목 × 반도체지수 큰 날", lambda r: r["semi"] and r["sox"] is not None and abs(r["sox"]) >= .02),
+            ("S&P 가 크게 움직인 날 (|S&P| ≥ 1%)", lambda r: r.get("sp") is not None and abs(r["sp"]) >= .01),
+            ("S&P 가 조용한 날 (|S&P| < 0.5%)", lambda r: r.get("sp") is not None and abs(r["sp"]) < .005))
+    for nm, fn in subs:
+        sub = [r for r in have if fn(r)]
+        dts = len({r["T"] for r in sub})
+        row = {"name": nm, "nDates": dts, "nObs": len(sub)}
+        if dts >= 2 * BLOCK:
+            row["vs2"] = skill_vs(sub, "g", "2", rnd, SUB_ALPHA)
+            row["vs1"] = skill_vs(sub, "g", "1", rnd, SUB_ALPHA)
+        out["subsets"].append(row)
+    # --- ③ S&P 효과를 통제한 확신도·불일치 시험
+    by_d = {}
+    for r in recs:
+        if r.get("sp") is not None:
+            by_d.setdefault(r["T"], []).append(r)
+    strata = (("|S&P| < 0.5%", lambda v: v < .005), ("0.5% ≤ |S&P| < 1%", lambda v: .005 <= v < .01), ("|S&P| ≥ 1%", lambda v: v >= .01))
+    out["control"]["strata"] = []
+    for nm, fn in strata:
+        sub = {d: [r for r in rs if fn(abs(r["sp"]))] for d, rs in by_d.items()}
+        sub = {d: v for d, v in sub.items() if v}
+        t = sep_test(sub, lambda r: abs(r["p"] - .5) >= .10, rnd, RULE_ALPHA)
+        out["control"]["strata"].append({"name": nm, "nObs": sum(len(v) for v in sub.values()), **t})
+    units, wins, tot = [], 0, 0
+    for d in sorted(by_d):
+        w = n = 0
+        for r in by_d[d]:
+            if r["sp"] == 0 or abs(r["p"] - .5) < 1e-9:
+                continue
+            if (r["p"] > .5) != (r["sp"] > 0):                       # 엔진이 'S&P 규칙'과 다르게 예측한 경우만
+                n += 1
+                w += 1 if (r["p"] > .5) == (r["y"] == 1) else 0
+        units.append((float(w), float(n)))
+        wins, tot = wins + w, tot + n
+    st = lambda t: (t[0] / t[1] - .5) * 100 if t[1] else None  # noqa: E731
+    out["control"]["disagree"] = {"n": tot, "winRate": wins / tot * 100 if tot else None,
+                                  "test": boot_units(units, rnd, RULE_ALPHA, st)}
     return out
 
 
@@ -447,6 +626,46 @@ def render(results, args):
             else:
                 L.append(f"| {ru['name']} | {f(ru['share'], 1)} | {f(ru['acc1'])} | {f(ru['acc2'])} | {f(t['mean'], 2, True)} | {f(t['lo'], 2, True)} | {'가려냄' if t['lo'] > 0 else '못 가려냄'} |")
         L.append("")
+        m = a.get("mag")
+        if m:
+            L.append("**④ 크기 예측: 엔진이 단순 베타 기준선보다 갭·종가 수익률의 크기를 더 잘 맞히는가** (개선 % = 1 − 엔진 오차/기준선 오차, 양수면 엔진이 낫다. 날짜 단위 블록 부트스트랩, 4개 비교 보정 단측 0.0125)\n")
+            L.append("| 대상 | 기준선 | 관측 | 제곱오차 개선 평균 % | 하한 | 절대오차 개선 평균 % | 하한 | 판정 |\n|---|---|---|---|---|---|---|---|")
+            for r in m["main"]:
+                a1, a2 = r["mse"], r["mae"]
+                if a1 and a2:
+                    ok = "엔진이 더함" if (a1["lo"] > 0 and a2["lo"] > 0) else ("기준선이 더 정확" if (a1["mean"] < 0 and a2["mean"] < 0) else "입증 못함")
+                    L.append(f"| {r['target']} | {r['base']} | {r['nObs']} | {f(a1['mean'], 2, True)} | {f(a1['lo'], 2, True)} | {f(a2['mean'], 2, True)} | {f(a2['lo'], 2, True)} | {ok} |")
+                else:
+                    L.append(f"| {r['target']} | {r['base']} | {r['nObs']} | n/a | n/a | n/a | n/a | 표본 부족 |")
+            L.append("")
+            L.append("예측과 실제의 상관(전체 합산): " + " / ".join(
+                f"{k} — " + ", ".join(f"{n} {f(v, 3)}" for n, v in d.items()) for k, d in m["corr"].items()) + "\n")
+            L.append("**⑤ 종목별 연동이 필요한 날만 따로 보기** (갭 크기, 제곱오차 개선 %, 단측 0.0167)\n")
+            L.append("| 부분집합 | 날짜 수 | 관측 | 2요인 대비 평균 % | 하한 | 1요인 대비 평균 % | 하한 |\n|---|---|---|---|---|---|---|")
+            for r in m["subsets"]:
+                v2, v1 = (r.get("vs2") or {}).get("mse"), (r.get("vs1") or {}).get("mse")
+                if v2 and v1:
+                    L.append(f"| {r['name']} | {r['nDates']} | {r['nObs']} | {f(v2['mean'], 2, True)} | {f(v2['lo'], 2, True)} | {f(v1['mean'], 2, True)} | {f(v1['lo'], 2, True)} |")
+                else:
+                    L.append(f"| {r['name']} | {r['nDates']} | {r['nObs']} | 표본 부족 | | | |")
+            L.append("")
+            c = m["control"]
+            L.append("**⑥ S&P 효과를 통제하고 보기**\n")
+            L.append("확신도(|p−0.5| ≥ 0.10)가 같은 크기의 S&P 등락 안에서도 적중률을 가르는지:\n")
+            L.append("| S&P 등락 크기 | 관측 | 확신 높음 % | 확신 낮음 % | 차이 하한 %p | 판정 |\n|---|---|---|---|---|---|")
+            for r in c["strata"]:
+                t = r["test"]
+                if t is None or r["acc1"] is None or r["acc2"] is None:
+                    L.append(f"| {r['name']} | {r['nObs']} | n/a | n/a | n/a | 표본 부족 |")
+                else:
+                    L.append(f"| {r['name']} | {r['nObs']} | {f(r['acc1'])} | {f(r['acc2'])} | {f(t['lo'], 2, True)} | {'가려냄' if t['lo'] > 0 else '못 가려냄'} |")
+            d = c["disagree"]
+            if d["winRate"] is not None and d["test"]:
+                L.append(f"\n엔진이 'S&P 방향 규칙'과 **다르게** 예측한 {d['n']}건에서 엔진이 맞힌 비율: {f(d['winRate'])}% "
+                         f"(50% 대비 {f(d['test']['mean'], 2, True)}%p, 단측 하한 {f(d['test']['lo'], 2, True)}%p → "
+                         f"{'엔진이 S&P 규칙에 정보를 더함' if d['test']['lo'] > 0 else '더한다고 입증 못함'})\n")
+            else:
+                L.append("\n엔진과 S&P 규칙이 다르게 예측한 경우가 부족해 비교하지 못했습니다.\n")
         if sig:
             L.append(f"**종합**: {'통과' if v['pass'] else '미통과'} — 적중률 우위와 Brier 이득의 하한이 모두 0을 넘어야 통과.\n")
         else:
@@ -462,6 +681,16 @@ def render(results, args):
     return "\n".join(L) + "\n"
 
 
+def _mag_summary(m):
+    if not m:
+        return None
+    g2 = next((r for r in m["main"] if r["target"].startswith("갭") and "2요인" in r["base"]), None)
+    d = m["control"]["disagree"]
+    return {"gapVs2": None if not (g2 and g2["mse"]) else {"mean": round(g2["mse"]["mean"], 2), "lo": round(g2["mse"]["lo"], 2)},
+            "disagree": None if d["winRate"] is None or not d["test"] else
+            {"n": d["n"], "winRate": round(d["winRate"], 2), "lo": round(d["test"]["lo"], 2)}}
+
+
 def summary_of(a):
     """사이트 배지·기록용 요약. 관문 3개: (1) S&P 단독 규칙보다 낫다 (2) Brier 이득 하한>0 (3) 비용 뒤 수익 하한>0 인 컷이 있다."""
     from datetime import datetime, timedelta, timezone
@@ -474,6 +703,7 @@ def summary_of(a):
             "acc": round(a["acc"], 2), "accBase": round(a["accBase"], 2),
             "accSpx": None if a.get("accSpx") is None else round(a["accSpx"], 2),
             "leakMismatch": a["pit"]["mismatch"],
+            "mag": _mag_summary(a.get("mag")),
             "gate": {"passed": int(g1) + int(g2) + int(g3), "total": 3, "vsSpx": g1, "brier": g2, "netOfCost": g3},
             "note": "참고용 통계 검증이며 투자 자문이 아님"}
 

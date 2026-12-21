@@ -140,5 +140,58 @@ class TestSummary(unittest.TestCase):
         self.assertEqual(wf.summary_of(n)["gate"]["passed"], 0)       # 잡음만 있으면 관문 0개
 
 
+def synth_mag(eng_noise, base_noise, seed=5, nd=80, nc=6):
+    """정답 = 갭 크기. 엔진 예측 = 정답 + 잡음(eng_noise), 기준선 = 정답 + 잡음(base_noise)"""
+    rnd = random.Random(seed)
+    recs = []
+    for i in range(nd):
+        T = f"2026{(i // 28) + 1:02d}{(i % 28) + 1:02d}"
+        for c in range(nc):
+            g = rnd.gauss(0, 1.5)
+            recs.append({"T": T, "code": f"C{c}", "gapr": g / 100, "ret": g / 100, "go": True,
+                         "eg": g + rnd.gauss(0, eng_noise), "er": g + rnd.gauss(0, eng_noise),
+                         "b1g": g + rnd.gauss(0, base_noise), "b1r": g + rnd.gauss(0, base_noise),
+                         "b2g": g + rnd.gauss(0, base_noise), "b2r": g + rnd.gauss(0, base_noise)})
+    return recs
+
+
+class TestMagnitude(unittest.TestCase):
+    def test_ols_recovers_coefficients(self):
+        rnd = random.Random(2)
+        X = [[1.0, rnd.gauss(0, 1), rnd.gauss(0, 1)] for _ in range(300)]
+        y = [0.5 + 2.0 * r[1] - 1.5 * r[2] for r in X]
+        w = wf.ols(X, y)
+        for got, want in zip(w, (0.5, 2.0, -1.5)):
+            self.assertAlmostEqual(got, want, places=6)
+
+    def test_better_engine_is_detected(self):
+        r = wf.skill_vs(synth_mag(0.3, 1.0), "g", "2", random.Random(1), wf.MAG_ALPHA)
+        self.assertGreater(r["mse"]["lo"], 0)
+        self.assertGreater(r["mae"]["lo"], 0)
+
+    def test_equal_engine_is_not_called_better(self):
+        r = wf.skill_vs(synth_mag(1.0, 1.0), "g", "2", random.Random(1), wf.MAG_ALPHA)
+        self.assertLessEqual(r["mse"]["lo"], 0)
+
+    def test_worse_engine_is_negative(self):
+        r = wf.skill_vs(synth_mag(1.5, 0.5), "g", "1", random.Random(1), wf.MAG_ALPHA)
+        self.assertLess(r["mse"]["mean"], 0)
+
+    def test_baselines_use_only_past_and_are_finite(self):
+        src, U, K = wf.build_demo(7, 1.0)
+        c = list(K)[0]
+        T = sorted(K[c].dates)[-30]
+        Ut = {s: wf.trunc(v, T) for s, v in U.items()}
+        sess = U["^GSPC"].last_before(T)
+        b = wf.beta_baselines(wf.trunc(K[c], T), Ut, sess)
+        self.assertIsNotNone(b)
+        for k in ("b1g", "b2g", "b1r", "b2r"):
+            self.assertTrue(abs(b[k]) < 50)
+        # 미래를 오염시켜도 같은 값
+        Up = {s: wf.poison(v, T) for s, v in U.items()}
+        b2 = wf.beta_baselines(wf.trunc(K[c], T), {s: wf.trunc(v, T) for s, v in Up.items()}, sess)
+        self.assertEqual(b, b2)
+
+
 if __name__ == "__main__":
     unittest.main()
