@@ -462,6 +462,22 @@ def render(results, args):
     return "\n".join(L) + "\n"
 
 
+def summary_of(a):
+    """사이트 배지·기록용 요약. 관문 3개: (1) S&P 단독 규칙보다 낫다 (2) Brier 이득 하한>0 (3) 비용 뒤 수익 하한>0 인 컷이 있다."""
+    from datetime import datetime, timedelta, timezone
+    t = a["tests"]
+    g1 = bool(t["accVsSpx"] and t["accVsSpx"]["lo"] > 0)
+    g2 = bool(t["brierGain"] and t["brierGain"]["lo"] > 0)
+    g3 = any(r["netLo"] is not None and r["netLo"] > 0 for r in a["abstain"])
+    kst = datetime.now(timezone(timedelta(hours=9))).strftime("%Y-%m-%d")
+    return {"asOf": kst, "label": a["label"], "period": a["targets"], "nDates": a["nDates"], "nObs": a["nObs"],
+            "acc": round(a["acc"], 2), "accBase": round(a["accBase"], 2),
+            "accSpx": None if a.get("accSpx") is None else round(a["accSpx"], 2),
+            "leakMismatch": a["pit"]["mismatch"],
+            "gate": {"passed": int(g1) + int(g2) + int(g3), "total": 3, "vsSpx": g1, "brier": g2, "netOfCost": g3},
+            "note": "참고용 통계 검증이며 투자 자문이 아님"}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--quick", action="store_true", help="빠른 스모크 (예측일 8일, 종목 8개)")
@@ -472,6 +488,7 @@ def main():
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--out", default=os.path.join(HERE, "RESULTS.md"))
+    ap.add_argument("--summary", default=None, help="사이트 배지용 요약 JSON 저장 경로 (첫 번째 세계 기준)")
     args = ap.parse_args()
     if args.quick:
         args.days, args.step, args.stocks = 24, 3, args.stocks or 8
@@ -493,6 +510,9 @@ def main():
     with open(os.path.splitext(args.out)[0] + ".json", "w", encoding="utf-8") as fh:
         json.dump(results, fh, ensure_ascii=False, indent=1)
     print(md)
+    if args.summary:
+        with open(args.summary, "w", encoding="utf-8") as fh:
+            json.dump(summary_of(results[0]), fh, ensure_ascii=False, indent=1)
     # 종료 코드: 시점 누설이 있으면 항상 1. 가상 시장 판정(실력 있음/없음)은 전체 실행에서만 따진다(--quick 은 표본 부족).
     leak = any(a["pit"]["mismatch"] for a in results)
     wrong = (not args.real and not args.quick) and any(not verdict(a, a["link"] != 0.0)["pass"] for a in results)
