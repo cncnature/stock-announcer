@@ -128,5 +128,17 @@ class TestAnalyse(unittest.TestCase):
         self.assertLess(r0["net"], 0)                           # 장중 평균 0 이면 비용 뒤는 음수
 
 
+class TestSummary(unittest.TestCase):
+    def test_gate_counts(self):
+        a = wf.analyse(synth(True))
+        a.update({"label": "x", "targets": ["20260101", "20260301"], "pit": {"mismatch": 0}})
+        sm = wf.summary_of(a)
+        self.assertEqual(sm["gate"]["total"], 3)
+        self.assertTrue(sm["gate"]["vsSpx"] and sm["gate"]["brier"])
+        n = wf.analyse(synth(False))
+        n.update({"label": "x", "targets": ["20260101", "20260301"], "pit": {"mismatch": 0}})
+        self.assertEqual(wf.summary_of(n)["gate"]["passed"], 0)       # 잡음만 있으면 관문 0개
+
+
 if __name__ == "__main__":
     unittest.main()

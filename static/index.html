@@ -1733,5 +1733,18 @@ function init(){
 }
 init();
 </script>
+<script>
+/* 검증 배지: GitHub Actions 가 저장한 최근 실데이터 검증 요약을 읽어 보여 준다. 못 읽으면 기본 '검증 중' 표시를 그대로 둔다. */
+(function(){try{
+  fetch("https://raw.githubusercontent.com/cncnature/stock-announcer/validation-results/latest.json",{cache:"no-store"})
+   .then(function(r){return r.ok?r.json():null}).then(function(j){
+     if(!j||!j.gate) return;
+     var el=document.querySelector("a.pill.verify"); if(!el) return;
+     el.textContent=el.textContent+" · 관문 "+j.gate.passed+"/"+j.gate.total+" 통과 ("+j.asOf+")";
+     el.title="최근 실데이터 검증 "+j.asOf+": 예측일 "+j.nDates+"일, 적중률 "+j.acc+"% (S&P 단독 규칙 "+j.accSpx+"%). "
+       +"관문 = ①S&P 단독 규칙보다 낫다 ②확률 정확도(Brier) ③비용 뒤 수익. 참고용이며 투자 자문이 아닙니다. 눌러서 자세히 보기";
+   }).catch(function(){});
+}catch(e){}})();
+</script>
 </body>
 </html>

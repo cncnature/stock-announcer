@@ -35,6 +35,13 @@ python validation/walkforward.py --real      # 실데이터 (야후·네이버 �
 
 저장소 **Actions 탭 → validate → Run workflow**. 가상 데이터만 쓰므로 시세 접속이나 비밀 키가 필요 없습니다. 결과는 실행 화면 요약과 `walkforward-results` 아티팩트로 남습니다.
 
+## 서버 PC 없이 GitHub 가 자동으로 (validate-real)
+
+`.github/workflows/validate-real.yml` 이 평일 17:00 KST 에 실데이터 검증을 직접 돌리고, 결과를 `validation-results` 브랜치
+(`latest.md`, `latest.json`, `history/날짜.json`)에 저장합니다. 사이트의 "🧪 검증 중" 배지가 `latest.json` 을 읽어
+"관문 n/3 통과"를 보여 줍니다. 지금 바로 돌려 보려면 **Actions 탭 → validate-real → Run workflow**.
+시세 사이트가 GitHub 서버 접속을 막으면 작업이 실패로 표시됩니다(가짜 결과는 만들지 않음).
+
 ## 한계
 
 - 가상 데이터 결과는 '엔진이 거짓 실력을 만들지 않는가 / 누설이 없는가'만 보여 줍니다. 실제 시장 실력은 `--real` 로만 알 수 있습니다.

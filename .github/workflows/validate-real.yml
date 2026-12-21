@@ -1,0 +1,71 @@
+name: validate-real
+
+# 서버 PC 없이 GitHub 가 직접 실데이터(야후·네이버) 걷기 검증을 돌립니다.
+#  - 평일 17:00 KST (한국 장 마감 뒤)에 자동 실행, 수동 실행도 가능 (Actions 탭 → validate-real → Run workflow)
+#  - 결과는 'validation-results' 브랜치(latest.md / latest.json / history/날짜.json)에 저장됩니다.
+#    사이트의 '검증 중' 배지가 이 latest.json 을 읽어 관문 통과 개수를 보여 줍니다.
+#  - 시세 사이트가 GitHub 서버 접속을 막으면 이 작업은 실패로 표시됩니다(가짜 결과를 만들지 않음).
+#  - 비밀 키는 쓰지 않습니다. 공개 저장소의 예약 실행은 60일간 저장소 활동이 없으면 GitHub 가 멈춥니다(다시 켜면 됨).
+on:
+  schedule:
+    - cron: "0 8 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "최근 몇 거래일 구간에서 예측일을 고를지 (기본 240)"
+        default: "240"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: validate-real
+  cancel-in-progress: false
+
+jobs:
+  real:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 실데이터 걷기 검증
+        run: |
+          python validation/walkforward.py --real --days "${{ github.event.inputs.days || '240' }}" \
+            --out validation/RESULTS-real.md --summary validation/summary-real.json
+      - name: 요약을 Actions 화면에 표시
+        if: always()
+        run: |
+          if [ -f validation/RESULTS-real.md ]; then cat validation/RESULTS-real.md >> "$GITHUB_STEP_SUMMARY"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: walkforward-real
+          path: validation/RESULTS-real.*
+      - name: 결과를 validation-results 브랜치에 저장
+        run: |
+          set -e
+          D=$(python -c "import json;print(json.load(open('validation/summary-real.json'))['asOf'])")
+          mkdir -p /tmp/out/history
+          cp validation/RESULTS-real.md /tmp/out/latest.md
+          cp validation/summary-real.json /tmp/out/latest.json
+          cp validation/summary-real.json "/tmp/out/history/$D.json"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin validation-results >/dev/null 2>&1; then
+            git fetch --depth=1 origin validation-results
+            git checkout -f -B validation-results FETCH_HEAD
+          else
+            git checkout --orphan validation-results
+            git rm -rf -q . || true
+          fi
+          mkdir -p history
+          cp /tmp/out/latest.md /tmp/out/latest.json .
+          cp "/tmp/out/history/$D.json" "history/$D.json"
+          git add latest.md latest.json history
+          git commit -m "실데이터 검증 결과 $D" || echo "변경 없음"
+          git push origin validation-results
