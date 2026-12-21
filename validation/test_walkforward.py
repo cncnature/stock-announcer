@@ -83,5 +83,50 @@ class TestHarness(unittest.TestCase):
         self.assertTrue(0 <= r["bp"] <= 1)
 
 
+def synth(oracle, seed=3, nd=60, nc=6):
+    """합성 기록: oracle=True 면 확률이 정답을 아는 경우, False 면 정답과 무관한 확률"""
+    rnd = random.Random(seed)
+    recs = []
+    for i in range(nd):
+        T = f"2026{(i // 28) + 1:02d}{(i % 28) + 1:02d}"
+        for c in range(nc):
+            y = 1 if rnd.random() < .5 else 0
+            p = (0.8 if y else 0.2) if oracle else rnd.uniform(.2, .8)
+            recs.append({"T": T, "code": f"C{c}", "p": p, "pg": p, "bp": .5, "y": y, "yg": y,
+                         "gapr": rnd.gauss(0, .01), "ret": rnd.gauss(0, .015), "intra": rnd.gauss(0, .012),
+                         "grade": rnd.choice("ABC"), "n": 400, "sp": rnd.gauss(0, .01),
+                         "skill": rnd.gauss(0, 3), "oacc": 50 + rnd.gauss(0, 5)})
+    return recs
+
+
+class TestAnalyse(unittest.TestCase):
+    def test_oracle_is_detected(self):
+        a = wf.analyse(synth(True))
+        self.assertGreater(a["tests"]["accLift"]["lo"], 0)
+        self.assertGreater(a["tests"]["accVsSpx"]["lo"], 0)     # S&P 단독 규칙(무작위)보다 낫다고 나와야 함
+
+    def test_noise_is_not_called_skill(self):
+        a = wf.analyse(synth(False))
+        self.assertLessEqual(a["tests"]["accVsSpx"]["lo"], 0)
+        for r in a["abstain"]:
+            if r["netLo"] is not None:
+                self.assertLessEqual(r["netLo"], 0)             # 비용 뒤 수익 하한이 0을 넘으면 안 됨
+        for ru in a["rules"]:
+            if ru["test"]:
+                self.assertLessEqual(ru["test"]["lo"], 0, ru["name"])   # 무관한 규칙은 '가려냄'이 나오면 안 됨
+
+    def test_track_record_uses_only_earlier_days(self):
+        recs = synth(True)
+        wf.analyse(recs)
+        first = sorted({r["T"] for r in recs})[:8]
+        self.assertTrue(all(r["trk"] is None for r in recs if r["T"] in first))
+        self.assertTrue(any(r["trk"] is not None for r in recs))
+
+    def test_costs_make_zero_edge_negative(self):
+        a = wf.analyse(synth(False))
+        r0 = a["abstain"][0]
+        self.assertLess(r0["net"], 0)                           # 장중 평균 0 이면 비용 뒤는 음수
+
+
 if __name__ == "__main__":
     unittest.main()
