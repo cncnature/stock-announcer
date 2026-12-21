@@ -130,7 +130,7 @@ svg text{font-family:var(--mono);font-size:10px;fill:var(--muted)}
 </main>
 <div class="tip" id="tip"></div>
 
-<script src="uslink-engine.js?v=5"></script>
+<script src="uslink-engine.js?v=6"></script>
 <script>
 "use strict";
 const $=s=>document.querySelector(s);
@@ -139,6 +139,7 @@ const fx=(v,n)=>{ if(v==null||isNaN(v)) return "-"; const r=+v.toFixed(n); retur
 const f1=v=>fx(v,1), f2=v=>fx(v,2);
 const cls=v=>v>0?"up":v<0?"down":"flat";
 const pct=v=>v==null?"-":v.toFixed(0)+"%";
+const PC_ALT=/^(localhost|127\.0\.0\.1)$/.test(location.hostname)?"":"http://localhost:8765";   // 같은 PC 에 server.py 가 켜져 있으면 미국 시세 두 번째 경로로 사용
 const dstr=d=>d?`${d.slice(4,6)}/${d.slice(6,8)}`:"-";
 const asOfKst=ts=>new Date(ts*1000).toLocaleTimeString("ko-KR",{timeZone:"Asia/Seoul",hour:"2-digit",minute:"2-digit",hour12:false})+" KST";   // 미국 시세가 찍힌 시각
 const W=n=>n==null?"-":Math.round(n).toLocaleString("ko-KR");
@@ -181,7 +182,7 @@ async function runBrowser(base, hs, force){
   const key="uslink.last:v"+USLink.ENGINE_VERSION+":"+hs.map(h=>h.code).join(",");
   for(const k of Object.keys(localStorage)) if(k.startsWith("uslink.last:")&&k!==key) localStorage.removeItem(k);   // 예전 버전 계산 결과 버림
   if(!force){ try{ const c=JSON.parse(localStorage.getItem(key)); if(c&&Date.now()-c.t<(c.d.provisional||c.d.usLive?60e3:5*60e3)&&c.d.engineVersion===USLink.ENGINE_VERSION) return c.d; }catch(e){} }
-  st.engine=new USLink.Engine(new USLink.WorkerSource(base), {ext:new USLink.ExtSignals()});
+  st.engine=new USLink.Engine(new USLink.WorkerSource(base, PC_ALT), {ext:new USLink.ExtSignals()});
   const names={}; hs.forEach(h=>names[h.code]=h.name);
   const codes=[...new Set([...hs.map(h=>h.code), ...USLink.KR_UNIVERSE.map(x=>x[0])])];
   const d=await st.engine.run(codes, names, (n,t)=>{ const m=$("#loadMsg"); if(m) m.textContent=`시세 받는 중 ${n}/${t} · 받은 뒤 휴대폰에서 직접 계산합니다`; });
@@ -229,7 +230,9 @@ function header(d){
   s.className="pill "+(d.provisional?"warn":"ok");
   $("#pTarget").innerHTML=`예측 대상 <b class="num">${dstr(d.target)}</b> 한국장${d.krOpen?" · 장중(실제 등락 비교)":""}`;
   const p=$("#pSrc");
-  p.textContent=d.demo?(st.staticMode?"데모 스냅샷 (서버 없음)":"데모 데이터 (가상)"):(d.engine==="browser"?"실데이터 · Worker 중계 · 이 기기에서 계산":"실데이터 · Yahoo + 네이버");
+  p.textContent=d.demo?(st.staticMode?"데모 스냅샷 (서버 없음)":"데모 데이터 (가상)"):(d.engine==="browser"?"실데이터 · Worker 중계 · 이 기기에서 계산":"실데이터 · Yahoo + 네이버")
+    +(d.usSources&&Object.keys(d.usSources).length?" · 미국 시세 "+Object.entries(d.usSources).map(([k,v])=>`${k} ${v}`).join(" / "):"");
+  p.title="미국 시세는 PC 직접 수신과 Worker 수신 중 더 최근 시각의 값을 씁니다 (두 화면이 같은 값으로 맞춰지도록)";
   p.className="pill "+(d.demo?"demo":"ok");
   $("#pGen").textContent=`${d.generatedAt} · ${d.elapsed}s`;
 }
@@ -500,7 +503,7 @@ async function pair(){
   box.innerHTML='<div class="loading"><div class="spin"></div></div>';
   let p;
   try{
-    if(st.mode==="browser"){ if(!st.engine) st.engine=new USLink.Engine(new USLink.WorkerSource(apiBase())); p=await st.engine.pair(s.code, sym); }
+    if(st.mode==="browser"){ if(!st.engine) st.engine=new USLink.Engine(new USLink.WorkerSource(apiBase(), PC_ALT)); p=await st.engine.pair(s.code, sym); }
     else p=await (await fetch(`/api/uslink/pair?kr=${s.code}&us=${encodeURIComponent(sym)}&demo=${st.demo?1:0}`)).json();
   }catch(e){}
   if(!p||!p.ok){ box.innerHTML='<div class="empty">산점도 데이터를 받지 못했습니다.</div>'; return; }

@@ -422,8 +422,26 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
+        self._cors()
         self.end_headers()
         self.wfile.write(body)
+
+    # GitHub Pages 화면(대가 픽 등)이 같은 PC 의 server.py 를 보조 데이터 경로로 쓸 수 있게 허용 (이 주소만)
+    PAGES_ORIGINS = ("https://cncnature.github.io",)
+
+    def _cors(self):
+        o = self.headers.get("Origin", "")
+        if o in self.PAGES_ORIGINS:
+            self.send_header("Access-Control-Allow-Origin", o)
+            self.send_header("Vary", "Origin")
+
+    def do_OPTIONS(self):  # 브라우저 사설망 접근(Private Network Access) 사전 확인
+        self.send_response(204)
+        self._cors()
+        if self.headers.get("Origin", "") in self.PAGES_ORIGINS:
+            self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+        self.end_headers()
 
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
@@ -438,6 +456,15 @@ class Handler(SimpleHTTPRequestHandler):
                                    "time": int(time.time() * 1000), "quotes": quotes,
                                    "indices": fetch_indices() if want_idx else None,
                                    "errors": errors})
+            if u.path == "/api/yahoo":
+                # 미국 시세 원본(PC 직접 + Worker 중 더 최근 것). Pages 화면이 같은 PC 의 server.py 를 두 번째 경로로 쓸 때 사용
+                sym = qs.get("sym", [""])[0].strip()
+                iv = "15m" if qs.get("iv", ["1d"])[0] == "15m" else "1d"
+                import re as _re
+                if not _re.fullmatch(r"[A-Za-z0-9^=.\-]{1,12}", sym):
+                    return self._json({"ok": False, "error": "bad symbol"}, 400)
+                src = engine(False).src
+                return self._json(src.yahoo(sym, rng="5d" if iv == "15m" else "2y", iv=iv, ttl=120 if iv == "15m" else 600))
             if u.path == "/api/fund":
                 codes = [c.strip() for c in qs.get("codes", [""])[0].split(",") if c.strip()]
                 codes = [c for c in codes if c.isalnum() and len(c) == 6][:20]

@@ -106,6 +106,32 @@ IPO_SKIP = 5        # 상장 직후 거래일(공모가 대비 급등락)은 학
 YAHOO = "https://{host}/v8/finance/chart/{sym}?range={rng}&interval={iv}&includePrePost=false"
 
 
+# 두 번째 미국 시세 경로: Cloudflare Worker 의 /api/yahoo (Cloudflare 서버가 Yahoo 에서 받음).
+# PC 직접 수신과 Worker 수신을 둘 다 받아 '더 최근 시각(meta.regularMarketTime)'의 응답을 쓴다 → PC 화면과 휴대폰 화면이 같은 값으로 수렴.
+# 환경변수 USLINK_ALT 로 바꾸거나 빈 값("")으로 끌 수 있다.
+ALT_YAHOO_BASE = os.environ.get("USLINK_ALT", "https://stock-announcer.cncnature.workers.dev").rstrip("/")
+_alt_pool = ThreadPoolExecutor(max_workers=6)
+
+
+def yahoo_time(d):
+    """Yahoo chart 응답의 마지막 시세 시각(초). 없으면 0"""
+    try:
+        r = d["chart"]["result"][0]
+        return int((r.get("meta") or {}).get("regularMarketTime") or (r.get("timestamp") or [0])[-1] or 0)
+    except Exception:
+        return 0
+
+
+def pick_fresher(direct, alt):
+    """둘 중 시세 시각이 더 늦은 것. 같으면 직접 받은 것. 한쪽만 있으면 그것. (uslink-engine.js pickFresher 와 같은 규칙)
+    반환: (데이터, 'pc'|'worker')"""
+    if alt is None or yahoo_time(alt) == 0:
+        return direct, "pc"
+    if direct is None or yahoo_time(direct) == 0:
+        return alt, "worker"
+    return (alt, "worker") if yahoo_time(alt) > yahoo_time(direct) else (direct, "pc")
+
+
 def us_hot(ts=None):
     """미국 정규장(동부 09:25~16:20, 평일)이면 True. 서머타임: 3월 둘째 일요일 ~ 11월 첫째 일요일 (휴장일은 무시)
     Windows 기본 Python 엔 시간대 DB(tzdata)가 없을 수 있어 직접 계산한다. worker.js usHot() 과 같은 규칙."""
@@ -547,6 +573,7 @@ class DataSource:
         os.makedirs(cache_dir, exist_ok=True)
         self.pool = ThreadPoolExecutor(max_workers=6)
         self.errors = []
+        self.used = {}   # 미국 시세를 어느 경로(pc/worker)에서 받았는지 횟수 (이번 계산에서 새로 받은 것만)
 
     # 디스크 캐시: 반복 실행·재시작 시 Yahoo/네이버 호출을 줄인다
     def _disk(self, key, ttl, fn):
@@ -570,7 +597,8 @@ class DataSource:
         # 10분 캐시면 PC(server.py)와 휴대폰(Worker)이 서로 다른 시각의 스냅숏을 써서 결과가 1~3%p 달라진다.
         if us_hot():
             ttl = min(ttl, 60)
-        def get():
+
+        def direct():
             last = None
             for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
                 try:
@@ -579,6 +607,31 @@ class DataSource:
                 except Exception as e:  # noqa
                     last = e
             raise last
+
+        def alt():   # Worker 는 1d=2y, 15m=5d 범위만 중계
+            if not ALT_YAHOO_BASE or (rng, iv) not in (("2y", "1d"), ("5d", "15m")):
+                return None
+            d = self.http_get(f"{ALT_YAHOO_BASE}/api/yahoo?sym={urllib.parse.quote(sym, safe='')}" + ("&iv=15m" if iv == "15m" else ""),
+                              timeout=8, cache_sec=30)
+            return d if isinstance(d, dict) and d.get("chart") else None
+
+        def get():
+            fa = _alt_pool.submit(alt)
+            d_err = None
+            try:
+                d = direct()
+            except Exception as e:  # noqa
+                d, d_err = None, e
+            try:
+                a = fa.result(timeout=12)
+            except Exception:
+                a = None
+            if d is None and a is None:
+                raise d_err or ValueError(f"{sym}: no data")
+            data, src = pick_fresher(d, a)
+            nm = "PC 서버" if src == "pc" else "Worker"
+            self.used[nm] = self.used.get(nm, 0) + 1
+            return data
         return self._disk(f"y_{sym}_{rng}_{iv}", ttl, get)
 
     def us_series(self, sym):
@@ -783,6 +836,8 @@ class Engine:
             if hit and not force and time.time() - hit[0] < (3600 if self.demo else 300):
                 return hit[1]
             self.src.errors = []
+            if hasattr(self.src, "used"):
+                self.src.used = {}
             res = self._run(codes)
             self.cache[key] = (time.time(), res)
             return res
@@ -885,7 +940,7 @@ class Engine:
         return {
             "ok": True, "demo": self.demo, "generatedAt": now.strftime("%Y-%m-%d %H:%M:%S KST"),
             "elapsed": round(time.time() - t0, 2), "target": target, "usSession": sess,
-            "usLive": us_live, "provisional": provisional, "usAsOf": meta.get("regularMarketTime"), "krOpen": kr_open,
+            "usLive": us_live, "provisional": provisional, "usAsOf": meta.get("regularMarketTime"), "usSources": dict(getattr(self.src, "used", {}) or {}), "krOpen": kr_open,
             "futures": {k: {"name": FUTURES[k], "drift": v * 100} for k, v in drift.items()},
             "market": {s: dict(last_us[s], name=n) for s, n in MARKET.items() if s in last_us},
             "usMovers": sorted(({"sym": s, "name": US_TICKERS[s][0], "themes": US_TICKERS[s][1], **last_us[s]}

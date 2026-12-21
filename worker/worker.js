@@ -54,7 +54,7 @@ export default {
 
     const url = new URL(request.url);
     try {
-      if (url.pathname === "/api/ping") return json({ ok: true, server: "stock-announcer-worker", version: 5, uslink: true, advisor: true, fund: true, usHot: usHot() }, 200, cors);
+      if (url.pathname === "/api/ping") return json({ ok: true, server: "stock-announcer-worker", version: 6, uslink: true, advisor: true, fund: 6, usHot: usHot() }, 200, cors);
 
       // 미국·선물·환율 일봉/15분봉 (Yahoo) — 원본 JSON 그대로
       if (url.pathname === "/api/yahoo") {
@@ -92,9 +92,11 @@ export default {
         return json({ ok: quotes.length > 0 || codes.length === 0, source: "naver", time: Date.now(), quotes, indices, errors }, 200, cors);
       }
 
-      // 투자 대가 픽 스크리닝: 지표 + 연간 재무만 (종목당 2회 호출, 무료 플랜 하위요청 50개 한도 → 20종목까지)
+      // 투자 대가 픽 스크리닝: 지표 + 연간 재무만.
+      // 종목당 네이버 호출 2회 + 캐시 조회·저장 4회 → 무료 플랜 하위요청 한도(50)를 넘지 않게 한 번에 6종목까지.
+      // (예전 20종목은 한도를 넘어 일부 종목이 빈 재무로 와서 PC 결과와 달랐음)
       if (url.pathname === "/api/fund") {
-        const codes = (url.searchParams.get("codes") || "").split(",").map(s => s.trim()).filter(c => /^[0-9A-Za-z]{6}$/.test(c)).slice(0, 20);
+        const codes = (url.searchParams.get("codes") || "").split(",").map(s => s.trim()).filter(c => /^[0-9A-Za-z]{6}$/.test(c)).slice(0, 6);
         const items = {};
         await Promise.all(codes.map(async code => {
           const it = items[code] = { code, info: {}, fin: null, errors: [] };

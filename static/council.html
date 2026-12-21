@@ -79,14 +79,13 @@ th{font-size:11px;color:var(--muted);font-weight:600} td.r,th.r{text-align:right
 </main>
 
 <script src="advisor-engine.js?v=2"></script>
-<script src="uslink-engine.js?v=5"></script>
+<script src="uslink-engine.js?v=6"></script>
 <script>
 "use strict";
 const $=s=>document.querySelector(s), esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"})[c]);
-const LS_KEY="stockAnnouncer.v1", CACHE_KEY="council.picks.v"+Advisor.VERSION;
+const LS_KEY="stockAnnouncer.v1", CACHE_KEY="council.picks.v"+Advisor.VERSION+".b6";
 const settings=()=>{ try{ return JSON.parse(localStorage.getItem(LS_KEY))||{}; }catch(e){ return {}; } };
 const onServer=()=>/^(localhost|127\.0\.0\.1)$/.test(location.hostname);
-const apiBase=()=>onServer()?"":String(settings().settings?.apiBase||"").trim().replace(/\/+$/,"");
 const won=v=>v==null?"-":Math.round(v).toLocaleString("ko-KR");
 
 /* ---------------- ① 실제 공개 보유 (수동 스냅숏) ----------------
@@ -134,19 +133,40 @@ function renderReal(){
 function universe(){
   const hs=(settings().holdings||[]).filter(h=>/^\d{6}$/.test(h.code));
   const m=new Map(); for(const [c,n,t] of USLink.KR_UNIVERSE) m.set(c,{code:c,name:n,themes:t.map(k=>USLink.THEMES[k]||k)});
-  for(const h of hs) if(!m.has(h.code)) m.set(h.code,{code:h.code,name:h.name||h.code,themes:["내 종목"]}); else m.get(h.code).mine=true;
-  for(const h of hs) m.get(h.code).mine=true;
+  for(const h of hs){ if(!m.has(h.code)) m.set(h.code,{code:h.code,name:h.name||h.code,themes:["테마 미지정"]}); m.get(h.code).mine=true; }
   return [...m.values()];
 }
-async function getJson(path){ const r=await fetch(apiBase()+path,{cache:"no-store"}); if(!r.ok) throw new Error("HTTP "+r.status); return r.json(); }
+/* 데이터 경로 두 곳: PC 서버(server.py, localhost:8765)와 Cloudflare Worker. 둘 다 시도해 빈 종목을 서로 채운다.
+   PC 화면: PC 서버 먼저 → 빠진 종목은 Worker / Pages·휴대폰: Worker 먼저 → 같은 PC 에서 server.py 가 켜져 있으면 빠진 종목을 PC 서버로 */
+const DEFAULT_WORKER="https://stock-announcer.cncnature.workers.dev";
+function sources(){
+  const w=String(settings().settings?.apiBase||"").trim().replace(/\/+$/,"")||DEFAULT_WORKER;
+  const pc=onServer()?"":"http://localhost:8765";
+  return onServer()?[{id:"PC 서버",base:pc},{id:"Worker",base:w}]:[{id:"Worker",base:w},{id:"PC 서버",base:pc}];
+}
+async function getJson(base,path,ms=15000){
+  const ac=new AbortController(), t=setTimeout(()=>ac.abort(),ms);
+  try{ const r=await fetch(base+path,{cache:"no-store",signal:ac.signal}); if(!r.ok) throw new Error("HTTP "+r.status); return await r.json(); } finally{ clearTimeout(t); }
+}
+const hasFund=f=>!!(f&&(f.fin||(f.info&&(f.info.per!=null||f.info.eps!=null))));
 async function fetchLive(U, onProg){
-  const codes=U.map(u=>u.code), px={}, fund={};
-  for(let i=0;i<codes.length;i+=20){ const b=codes.slice(i,i+20);
-    const q=await getJson(`/api/quotes?codes=${b.join(",")}&indices=0`); for(const x of q.quotes||[]) px[x.code]=x.price;
-    const f=await getJson(`/api/fund?codes=${b.join(",")}`); Object.assign(fund,f.items||{});
-    onProg(Math.min(codes.length,i+20),codes.length); }
-  if(!Object.values(fund).some(f=>f.fin||Object.keys(f.info||{}).length>1)) throw new Error("재무 데이터를 받지 못했습니다");
-  return {px,fund};
+  // 같은 묶음 크기(6종목)로 받고, 재무·시세가 빈 종목은 다른 경로에서 2종목씩 다시 받는다
+  const codes=U.map(u=>u.code), px={}, fund={}, from={}, B=6, src=sources(), used={};
+  const take=(id,items,qs)=>{ for(const c in items||{}) if(hasFund(items[c])&&!hasFund(fund[c])){ fund[c]=items[c]; from[c]=id; used[id]=(used[id]||0)+1; }
+    for(const x of qs||[]) if(x.price&&!px[x.code]) px[x.code]=x.price; };
+  const miss=()=>codes.filter(c=>!hasFund(fund[c])||!px[c]);
+  const errs=[];
+  for(const [k,S] of src.entries()){
+    const todo=k===0?codes:miss(); if(!todo.length) break;
+    const bs=k===0?B:2; let ok=true;
+    for(let i=0;i<todo.length&&ok;i+=bs){ const b=todo.slice(i,i+bs);
+      try{ const [f,q]=await Promise.all([getJson(S.base,`/api/fund?codes=${b.join(",")}`, k?6000:15000), getJson(S.base,`/api/quotes?codes=${b.join(",")}&indices=0`, k?6000:15000)]); take(S.id,f.items,q.quotes); }
+      catch(e){ errs.push(`${S.id}: ${e.message}`); if(i===0) ok=false; }   // 첫 묶음부터 실패하면 그 경로는 꺼진 것으로 보고 건너뜀
+      onProg(`${S.id} ${Math.min(todo.length,i+bs)}/${todo.length}`); }
+    if(k===0&&miss().length<=12) await Promise.all(miss().map(c=>getJson(S.base,`/api/fund?codes=${c}`).then(f=>take(S.id,f.items)).catch(()=>{})));   // 같은 경로 1회 재시도 (몇 종목만 빠졌을 때)
+  }
+  if(!codes.some(c=>hasFund(fund[c]))) throw new Error("재무 데이터를 받지 못했습니다 ("+errs.slice(0,2).join("; ")+")");
+  return {px,fund,from,used,failed:miss()};
 }
 function demoData(U){   // 연결이 없을 때 화면 확인용 가상 재무 (종목코드로 고정된 난수)
   const px={}, fund={};
@@ -188,6 +208,7 @@ function renderRule(S, D){
     <div class="card"><h3>멍거가 피하는 종목 <small>역발상 거부권 (적자 · 과도한 부채 · 평범한 수익력에 비싼 값)</small></h3><span class="tag rule">원칙 기반</span>
       ${avoid.map(x=>`<div class="pick"><div class="sc bad">✗</div><div style="flex:1"><b>${esc(x.name)}</b> <span class="muted num">${x.code}</span> ${x.mine?'<span class="tag">내 종목</span>':""}<ul>${x.C.masters[2].vetoes.map(v=>`<li>${esc(v)}</li>`).join("")}</ul></div></div>`).join("")||'<div class="empty">거부 사유가 나온 종목이 없습니다</div>'}</div>
   </div>
+  ${D.failed&&D.failed.length?`<div class="why warnc" style="margin-top:6px">시세·재무를 받지 못해 빠진 종목 ${D.failed.length}개: ${esc(D.failed.map(c=>(universe().find(u=>u.code===c)||{name:c}).name).join(", "))} · '스크리닝 다시 하기'로 재시도</div>`:""}
   <div class="why" style="margin-top:6px">채점 ${S.length}종목 (재무 자료 충분도 60% 미만 ${S.length-ok.length}종목은 상위 목록에서 제외) · 버핏·린치 목록은 멍거 거부권 종목 제외 · 국고채 금리 ${Advisor.DEFAULTS.bondYield}% 가정${D.demo?' · <b class="warnc">데모(가상) 재무</b>':""}</div>`;
   // 테마
   const T={}; for(const x of ok) for(const t of x.themes){ (T[t]=T[t]||[]).push(x); }
@@ -205,16 +226,14 @@ async function run(force){
   if(!force){ try{ const c=JSON.parse(localStorage.getItem(CACHE_KEY)); if(c&&Date.now()-c.t<60*60e3&&c.n===U.length){ show(c.D,c.t); return; } }catch(e){} }
   $("#rule").innerHTML='<div class="empty" id="prog">시세·재무 받는 중…</div>';
   let D;
-  const live=onServer()||apiBase();
-  if(live){ try{ D=await fetchLive(U,(n,t)=>{ const p=$("#prog"); if(p) p.textContent=`시세·재무 받는 중 ${n}/${t}`; }); }catch(e){ D=demoData(U); D.err=/HTTP 404/.test(e.message)&&!onServer()?"Worker 가 예전 버전입니다. 저장소의 worker.js 로 다시 배포해 주세요(/api/fund 추가)":e.message; } }
-  else D=demoData(U);
+  { try{ D=await fetchLive(U,m=>{ const p=$("#prog"); if(p) p.textContent=`시세·재무 받는 중 · ${m}`; }); }catch(e){ D=demoData(U); D.err=/HTTP 404/.test(e.message)&&!onServer()?"Worker 가 예전 버전입니다. 저장소의 worker.js 로 다시 배포해 주세요(/api/fund 추가)":e.message; } }
   const t=Date.now(); if(!D.demo) try{ localStorage.setItem(CACHE_KEY,JSON.stringify({t,n:U.length,D})); }catch(e){}
   show(D,t);
 }
 function show(D,t){
   const U=universe();
   $("#srcPill").className="pill "+(D.demo?"demo":"ok");
-  $("#srcPill").textContent=D.demo?(D.err?`데모 데이터 (실데이터 실패: ${D.err})`:"데모 데이터 · 주가 아나운서 설정에서 '시세 중계 주소'를 넣으면 실데이터"):(onServer()?"실데이터 · 네이버 (PC 서버)":"실데이터 · Worker 중계");
+  $("#srcPill").textContent=D.demo?`데모 데이터 (실데이터 실패: ${D.err||"연결 없음"})`:"실데이터 · "+Object.entries(D.used||{}).map(([k,v])=>`${k} ${v}`).join(" + ")+"종목";
   $("#asOf").textContent="채점 "+new Date(t).toLocaleString("ko-KR",{timeZone:"Asia/Seoul",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"})+" KST · 1시간 보관";
   renderRule(score(U,D),D);
 }

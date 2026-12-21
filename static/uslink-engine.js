@@ -337,14 +337,34 @@ function yahooSeries(d) {
 }
 
 // ---------------------------------------------------------------- 데이터 (Worker)
+/* 미국 시세 두 경로 중 더 최근 시각(meta.regularMarketTime)의 응답을 쓴다. 같으면 첫 번째. (uslink.py pick_fresher 와 같은 규칙) */
+function yahooTime(d) { try { const r = d.chart.result[0]; return +((r.meta || {}).regularMarketTime || (r.timestamp || [0]).slice(-1)[0] || 0); } catch (e) { return 0; } }
+function pickFresher(a, b) {   // a = 기본 경로, b = 보조 경로 → [데이터, 0|1]
+  if (!b || !yahooTime(b)) return [a, 0];
+  if (!a || !yahooTime(a)) return [b, 1];
+  return yahooTime(b) > yahooTime(a) ? [b, 1] : [a, 0];
+}
 class WorkerSource {
-  constructor(base) { this.base = base.replace(/\/+$/, ""); this.errors = []; }
-  async get(path) {
-    const r = await fetch(this.base + path, { cache: "no-store" });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    return r.json();
+  // alt: 보조 경로(예: 같은 PC 에서 켜 둔 server.py). 첫 실패 뒤에는 쓰지 않는다
+  constructor(base, alt) { this.base = base.replace(/\/+$/, ""); this.alt = (alt || "").replace(/\/+$/, ""); this.errors = []; this.used = {}; this.names = ["Worker", "PC 서버"]; }
+  async get(path, base = this.base, ms = 20000) {
+    const ac = typeof AbortController !== "undefined" ? new AbortController() : null, t = ac && setTimeout(() => ac.abort(), ms);
+    try {
+      const r = await fetch(base + path, { cache: "no-store", ...(ac ? { signal: ac.signal } : {}) });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      return await r.json();
+    } finally { if (t) clearTimeout(t); }
   }
-  async us(sym) { return yahooSeries(await this.get(`/api/yahoo?sym=${encodeURIComponent(sym)}`)); }
+  async yahoo(path) {
+    const pa = this.get(path).catch(e => { this.errors.push(`Worker ${path}: ${e.message}`); return null; });
+    const pb = this.alt ? this.get(path, this.alt, 4000).catch(() => { this.alt = ""; return null; }) : Promise.resolve(null);
+    const [a, b] = await Promise.all([pa, pb]);
+    if (!a && !b) throw new Error("no data");
+    const [d, k] = pickFresher(a && a.chart ? a : null, b && b.chart ? b : null);
+    const nm = this.names[k]; this.used[nm] = (this.used[nm] || 0) + 1;
+    return d;
+  }
+  async us(sym) { return yahooSeries(await this.yahoo(`/api/yahoo?sym=${encodeURIComponent(sym)}`)); }
   async kr(code) {
     try {
       const d = await this.get(`/api/kbars?code=${code}`);
@@ -369,7 +389,7 @@ class WorkerSource {
   }
   async futuresDrift(sym, closeTs) {
     try {
-      const d = await this.get(`/api/yahoo?sym=${encodeURIComponent(sym)}&iv=15m`);
+      const d = await this.yahoo(`/api/yahoo?sym=${encodeURIComponent(sym)}&iv=15m`);
       const r = d.chart.result[0], ts = r.timestamp || [], cl = r.indicators.quote[0].close;
       let base = null;
       ts.forEach((t, i) => { if (cl[i] != null && t <= closeTs) base = cl[i]; });
@@ -403,7 +423,7 @@ class Engine {
     const t0 = Date.now(), now = this.now();
     for (const [c, n] of Object.entries(names || {})) if (n && !KR_NAME[c]) KR_NAME[c] = n;
     const [target, krOpen] = this.targetDay(now);
-    this.src.errors = [];
+    this.src.errors = []; if (this.src.used) this.src.used = {};
     let archive = [];
     if (this.ext) { try { archive = await this.ext.archive(); } catch (e) { this.src.errors.push("외부 신호: " + e.message); } }
     const extOnly = extCodes(archive).filter(c => !codes.includes(c));
@@ -458,7 +478,7 @@ class Engine {
     const fmt = now.t.toISOString().slice(0, 19).replace("T", " ");
     return {
       ok: true, demo: this.demo, engine: "browser", generatedAt: fmt + " KST", elapsed: +((Date.now() - t0) / 1000).toFixed(2),
-      target, usSession: sess, usLive, provisional, usAsOf: meta.regularMarketTime ?? null, krOpen,
+      target, usSession: sess, usLive, provisional, usAsOf: meta.regularMarketTime ?? null, usSources: { ...(this.src.used || {}) }, krOpen,
       futures: Object.fromEntries(Object.entries(drift).map(([k, v]) => [k, { name: FUTURES[k], drift: v * 100 }])),
       market,
       usMovers: Object.keys(US_TICKERS).filter(s => lastUs[s]).map(s => ({ sym: s, name: US_TICKERS[s][0], themes: US_TICKERS[s][1], ...lastUs[s] })).sort((a, b) => b.ret - a.ret),
