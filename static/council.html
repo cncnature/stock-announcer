@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🎩</text></svg>">
+<title>투자 대가 픽 · 버핏 · 린치 · 멍거</title>
+<style>
+:root{--bg:#080b12;--panel:#0f1420;--panel2:#151c2c;--line:#1f2840;--text:#e6ebf4;--muted:#8792aa;--dim:#5d6780;
+  --up:#ff4d5e;--down:#3d8bff;--accent:#f5c451;--ok:#3ccf91;--warn:#f59f45;--bad:#ff9b7a;--mono:ui-monospace,"SF Mono","Cascadia Mono",Consolas,monospace}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--text);font:13.5px/1.5 "Pretendard","Apple SD Gothic Neo","Malgun Gothic",system-ui,sans-serif}
+a{color:var(--accent)} button{font:inherit;color:inherit}
+.num{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.muted{color:var(--muted)} .ok{color:var(--ok)} .bad{color:var(--bad)} .warnc{color:var(--warn)}
+header{position:sticky;top:0;z-index:5;background:rgba(8,11,18,.94);backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
+.bar{display:flex;align-items:center;gap:10px;padding:9px 18px;flex-wrap:wrap}
+.logo{font-weight:800;font-size:15.5px} .logo small{font-weight:500;color:var(--muted);font-size:11.5px;margin-left:6px}
+.pill{padding:4px 10px;border-radius:99px;background:var(--panel2);border:1px solid var(--line);font-size:12px;white-space:nowrap}
+.pill.ok{border-color:rgba(60,207,145,.45);color:var(--ok)} .pill.demo{border-color:rgba(245,196,81,.5);color:var(--accent)}
+.btn{padding:6px 12px;border-radius:9px;background:var(--panel2);border:1px solid var(--line);cursor:pointer;text-decoration:none;color:var(--text);white-space:nowrap}
+.btn:hover{border-color:var(--accent)} .btn.primary{background:var(--accent);color:#111;border-color:var(--accent);font-weight:700}
+.spacer{flex:1}
+.warnbar{padding:7px 18px;background:rgba(245,159,69,.08);border-bottom:1px solid rgba(245,159,69,.25);font-size:12px;color:#f3c99a}
+main{max-width:1280px;margin:0 auto;padding:16px 18px 60px}
+h2{font-size:17px;margin:22px 0 4px} h2 small{font-size:12px;font-weight:500;color:var(--muted)}
+.lead{color:var(--muted);font-size:12.5px;margin:0 0 10px}
+.grid3{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 14px}
+.card h3{margin:0 0 2px;font-size:15px;display:flex;justify-content:space-between;gap:8px;align-items:baseline}
+.card h3 small{font-weight:500;color:var(--muted);font-size:11.5px}
+.tag{display:inline-block;font-size:11px;padding:1px 7px;border-radius:99px;border:1px solid var(--line);color:var(--muted);margin-right:4px}
+.tag.real{border-color:rgba(60,207,145,.5);color:var(--ok)} .tag.rule{border-color:rgba(245,196,81,.5);color:var(--accent)}
+table{width:100%;border-collapse:collapse;font-size:12.5px} th,td{padding:5px 6px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+th{font-size:11px;color:var(--muted);font-weight:600} td.r,th.r{text-align:right}
+.why{font-size:11.5px;color:var(--muted)}
+.chg{font-size:12px;line-height:1.7;margin-top:6px}
+.pick{display:flex;gap:10px;padding:7px 0;border-bottom:1px solid var(--line)} .pick:last-child{border-bottom:0}
+.pick .sc{min-width:42px;text-align:right;font-family:var(--mono);font-weight:700}
+.pick b{font-size:13.5px} .pick .lab{font-size:12px;font-weight:600}
+.pick ul{margin:2px 0 0;padding:0;list-style:none;font-size:11.5px;color:var(--muted)}
+.themes{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:8px}
+.theme{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:8px 10px}
+.theme b{font-size:13px} .bar2{height:6px;border-radius:3px;background:var(--line);overflow:hidden;margin:5px 0}.bar2 i{display:block;height:100%}
+.empty{padding:22px;text-align:center;color:var(--muted)}
+.foot{font-size:11px;color:var(--dim);margin-top:18px;line-height:1.6}
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <div class="logo">🎩 투자 대가 픽<small>BUFFETT · LYNCH · MUNGER</small></div>
+    <span class="pill" id="srcPill">연결 확인 중</span>
+    <span class="pill muted" id="asOf"></span>
+    <div class="spacer"></div>
+    <button class="btn primary" id="btnRun">↻ 스크리닝 다시 하기</button>
+    <a class="btn" href="uslink.html">🌉 미국→한국 연동</a>
+    <a class="btn" href="./">🎙 주가 아나운서로</a>
+  </div>
+  <div class="warnbar">⚠ <b>두 가지를 구분해 표시합니다.</b> <span class="tag real">실제 공개</span> 미국 SEC 13F 등 공개 서류에 나온 실제 보유 · <span class="tag rule">원칙 기반</span> 이 앱이 세 대가의 공개된 원칙을 규칙으로 옮겨 한국 종목을 채점한 결과. 원칙 기반 픽은 그 인물이 실제로 고른 종목이 아니며, 참고 정보일 뿐 투자 권유가 아닙니다.</div>
+</header>
+<main>
+  <h2>① 실제 공개 보유 <small>최근 공개 서류 기준 · 이 화면에 고정된 스냅숏</small></h2>
+  <p class="lead">세 사람 중 지금 포트폴리오가 공개되는 곳은 버크셔 해서웨이(버핏이 세운 회사)와 데일리 저널(멍거가 이끌던 회사)뿐입니다. 린치는 1990년 마젤란 펀드 운용에서 물러나 공개 포트폴리오가 없습니다.</p>
+  <div class="grid3" id="real"></div>
+
+  <h2>② 원칙 기반 한국 픽 <small>대가별 원칙 점수 상위 · 세 대가 공통 픽 · 멍거가 피하는 종목</small></h2>
+  <p class="lead" id="uniLead">대상: 미국→한국 연동 화면의 한국 종목 + 내 보유 종목. 지표(PER·PBR·EPS·BPS·배당)와 연간 재무(ROE·부채비율·영업이익률·EPS)만으로 채점합니다(차트·수급 제외).</p>
+  <div id="rule"><div class="empty">불러오는 중…</div></div>
+
+  <h2>③ 대가들이 좋게 보는 테마 <small>원칙 기반 점수의 테마별 평균 · 실제 보유 테마</small></h2>
+  <div id="themes"><div class="empty">스크리닝이 끝나면 표시됩니다.</div></div>
+
+  <div class="foot">
+    원칙 출처: Berkshire Hathaway 주주서한(1977·1979·1987·1992), R. Hagstrom 『The Warren Buffett Way』(1994), P. Lynch 『One Up on Wall Street』(1989) 7·13장, C. Munger 'The Psychology of Human Misjudgment'(1995)·『Poor Charlie's Almanack』(2005). 규칙 엔진: <code>advisor-engine.js</code> (상세 패널 '투자 대가 원탁회의'와 같은 엔진).<br>
+    13F 는 분기 말 기준 미국 상장 주식만 보여 주며 45일 늦게 공개됩니다. 현금·채권·비상장·미국 밖 주식(예: 버크셔의 일본 5대 상사)은 빠집니다. 공개 보유는 수동으로 갱신하는 스냅숏이므로 아래 출처 날짜를 확인하세요.<br>
+    데이터: 네이버 증권(비공식). 매매 판단과 책임은 본인에게 있습니다.
+  </div>
+</main>
+
+<script src="advisor-engine.js?v=2"></script>
+<script src="uslink-engine.js?v=5"></script>
+<script>
+"use strict";
+const $=s=>document.querySelector(s), esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"})[c]);
+const LS_KEY="stockAnnouncer.v1", CACHE_KEY="council.picks.v"+Advisor.VERSION;
+const settings=()=>{ try{ return JSON.parse(localStorage.getItem(LS_KEY))||{}; }catch(e){ return {}; } };
+const onServer=()=>/^(localhost|127\.0\.0\.1)$/.test(location.hostname);
+const apiBase=()=>onServer()?"":String(settings().settings?.apiBase||"").trim().replace(/\/+$/,"");
+const won=v=>v==null?"-":Math.round(v).toLocaleString("ko-KR");
+
+/* ---------------- ① 실제 공개 보유 (수동 스냅숏) ----------------
+   버크셔: SEC 13F-HR 2026년 3분기(2026-09-30 기준, 2026-11-16 제출) · 총 $304.2B · 30종목
+     출처: https://hedgefundalpha.com/news/q3-2026-13f-berkshire-hathaway/ (상위 10·변동), https://13f.info/manager/0001067983-berkshire-hathaway-inc (제출일·총액·종목 수 교차 확인)
+   데일리 저널: SEC 13F-HR 2026년 3분기(2026-09-30 기준, 2026-11-02 제출) · 약 $250M · 4종목, 6월 대비 주식 수 변동 없음
+     출처: https://fourweekmba.com/ai-mungers-daily-journal-still-holds-4-stocks-wells-fargo-1st/  (비중은 보유 금액으로 계산) */
+const REAL=[
+  {who:"버크셔 해서웨이", sub:"버핏이 세운 회사 · 2025년 말 버핏 CEO 퇴임 후 그렉 에이블 CEO", asOf:"2026-09-30 기준 · 2026-11-16 공개 (13F)",
+   total:"$304.2B · 30종목", src:[["Hedge Fund Alpha","https://hedgefundalpha.com/news/q3-2026-13f-berkshire-hathaway/"],["13f.info","https://13f.info/manager/0001067983-berkshire-hathaway-inc"]],
+   rows:[["애플","AAPL",24.9,"빅테크","소비자 독점력: 생태계 전환 비용(해자), 대규모 자사주 매입"],
+         ["아메리칸 익스프레스","AXP",15.2,"금융","고소득 고객 결제망: 가격 결정력 · 높은 ROE"],
+         ["코카콜라","KO",11.3,"소비재","1988년부터 보유: 브랜드 해자 · 꾸준한 배당 성장"],
+         ["알파벳 A·C","GOOGL",11.9,"빅테크","검색·클라우드: 높은 이익률과 순현금"],
+         ["뱅크오브아메리카","BAC",8.2,"금융","예금 기반 저비용 자금 · 3분기에 5.7% 줄임"],
+         ["셰브런","CVX",5.7,"에너지","배당·자사주로 주주 환원 · 원유 가격 헤지"],
+         ["옥시덴탈","OXY",4.8,"에너지","셰일 원가 경쟁력 · 우선주와 함께 보유"],
+         ["무디스","MCO",3.7,"금융","신용평가 과점: 자본이 거의 필요 없는 사업"],
+         ["처브","CB",3.7,"보험","보험 인수 규율 · 버크셔 본업과 같은 업"]],
+   chg:"신규: 벤딩 스푼스(BSP) · 늘림: 레나(주택, 주식 수 +98.6%), 델타항공(+12.4%) · 줄임: 뱅크오브아메리카, 베리사인(−34%), 캐피털원(−62%), 크로거, 뉴코어, 다비타 · 전량 매도: 없음",
+   note:"13F 에 없는 큰 보유: 일본 5대 종합상사(이토추·마루베니·미쓰비시·미쓰이·스미토모, 주주서한에서 공개). 일부 종목은 버핏이 아닌 투자 매니저가 고른 것입니다.",
+   themes:["빅테크","금융","소비재","에너지","보험"]},
+  {who:"데일리 저널 (멍거)", sub:"멍거가 1977~2022년 회장을 맡았던 회사 · 멍거 2023년 11월 별세", asOf:"2026-09-30 기준 · 2026-11-02 공개 (13F)",
+   total:"약 $250M · 4종목 · 변동 없음", src:[["FourWeekMBA","https://fourweekmba.com/ai-mungers-daily-journal-still-holds-4-stocks-wells-fargo-1st/"]],
+   rows:[["웰스파고","WFC",45,"금융","미국 최대 예금망 중 하나: '훌륭한 사업을 적정 가격에'"],
+         ["뱅크오브아메리카","BAC",44,"금융","버크셔와 같은 종목: 저비용 예금 해자"],
+         ["알리바바","BABA",8,"중국 플랫폼","멍거가 2021년 매수, 2023년 일부 매도 후 유지"],
+         ["US 뱅코프","USB",3,"금융","보수적 대출·수수료 사업"]],
+   chg:"2026년 6월 대비 주식 수 변동 없음. 멍거 별세 뒤에도 포트폴리오를 거의 그대로 두고 있음('앉아 있기 투자').",
+   note:"비중은 보유 금액으로 계산한 근사치.", themes:["금융","중국 플랫폼"]},
+  {who:"피터 린치", sub:"1977~1990 피델리티 마젤란 펀드 운용 · 은퇴", asOf:"공개 포트폴리오 없음", total:"-", src:[],
+   rows:[], chg:"현재 개인 보유를 공개하지 않습니다. 아래 ② 에서 린치의 원칙(종목 유형 · 배당 조정 PEG · 부채)으로 고른 한국 종목만 보여 줍니다.",
+   note:"린치의 대표 원칙: '내가 잘 아는 회사에서 출발하라', '이야기를 2분 안에 설명할 수 있어야 한다', 'PER 이 성장률의 절반이면 매우 좋다'.", themes:[]},
+];
+function renderReal(){
+  $("#real").innerHTML=REAL.map(r=>`<div class="card"><h3>${esc(r.who)} <small>${esc(r.asOf)}</small></h3>
+    <div class="muted" style="font-size:12px">${esc(r.sub)} · ${esc(r.total)} <span class="tag real">실제 공개</span></div>
+    ${r.rows.length?`<table style="margin-top:6px"><thead><tr><th>종목</th><th class="r">비중</th><th>테마 · 원칙으로 본 근거</th></tr></thead><tbody>
+      ${r.rows.map(x=>`<tr><td><b>${esc(x[0])}</b> <span class="muted num">${x[1]}</span></td><td class="r num">${x[2]}%</td><td><span class="tag">${esc(x[3])}</span><div class="why">${esc(x[4])}</div></td></tr>`).join("")}</tbody></table>`:""}
+    <div class="chg">${esc(r.chg)}</div><div class="why" style="margin-top:4px">${esc(r.note)}</div>
+    ${r.src.length?`<div class="why" style="margin-top:4px">출처: ${r.src.map(([t,u])=>`<a href="${u}" target="_blank" rel="noopener">${esc(t)}</a>`).join(" · ")}</div>`:""}</div>`).join("");
+}
+
+/* ---------------- ② 원칙 기반 스크리닝 ---------------- */
+function universe(){
+  const hs=(settings().holdings||[]).filter(h=>/^\d{6}$/.test(h.code));
+  const m=new Map(); for(const [c,n,t] of USLink.KR_UNIVERSE) m.set(c,{code:c,name:n,themes:t.map(k=>USLink.THEMES[k]||k)});
+  for(const h of hs) if(!m.has(h.code)) m.set(h.code,{code:h.code,name:h.name||h.code,themes:["내 종목"]}); else m.get(h.code).mine=true;
+  for(const h of hs) m.get(h.code).mine=true;
+  return [...m.values()];
+}
+async function getJson(path){ const r=await fetch(apiBase()+path,{cache:"no-store"}); if(!r.ok) throw new Error("HTTP "+r.status); return r.json(); }
+async function fetchLive(U, onProg){
+  const codes=U.map(u=>u.code), px={}, fund={};
+  for(let i=0;i<codes.length;i+=20){ const b=codes.slice(i,i+20);
+    const q=await getJson(`/api/quotes?codes=${b.join(",")}&indices=0`); for(const x of q.quotes||[]) px[x.code]=x.price;
+    const f=await getJson(`/api/fund?codes=${b.join(",")}`); Object.assign(fund,f.items||{});
+    onProg(Math.min(codes.length,i+20),codes.length); }
+  if(!Object.values(fund).some(f=>f.fin||Object.keys(f.info||{}).length>1)) throw new Error("재무 데이터를 받지 못했습니다");
+  return {px,fund};
+}
+function demoData(U){   // 연결이 없을 때 화면 확인용 가상 재무 (종목코드로 고정된 난수)
+  const px={}, fund={};
+  for(const u of U){ let s=+u.code||7; const r=()=>((s=(s*9301+49297)%233280)/233280);
+    const eps=1000+r()*9000, roe=2+r()*24, g=-0.1+r()*0.4, P=["2023","2024","2025","2026E"];
+    px[u.code]=Math.round(eps*(6+r()*30)); fund[u.code]={info:{per:px[u.code]/eps,pbr:roe/100*px[u.code]/eps,eps,bps:eps/(roe/100),div:r()*4},
+      fin:{periods:P.map(k=>({key:k,title:k,est:/E/.test(k)})),rows:{"ROE":P.map(()=>roe+(r()-.5)*4),"EPS":P.map((k,i)=>eps*Math.pow(1+g,i-2)),"부채비율":P.map(()=>20+r()*200),"영업이익률":P.map(()=>2+r()*22)}}}; }
+  return {px,fund,demo:true};
+}
+function score(U,D){
+  const out=[];
+  for(const u of U){ const f=D.fund[u.code], p=D.px[u.code]; if(!f||!p) continue;
+    const C=Advisor.council({px:p, info:f.info||{}, fin:f.fin||null, tech:{}});
+    out.push({...u, px:p, C, cov:C.F.coverage}); }
+  return out;
+}
+const topR=(m,n=2)=>m.R.filter(r=>r.s!==0).sort((a,b)=>Math.abs(b.s)-Math.abs(a.s)||b.s-a.s).slice(0,n);
+function pickRow(x,m,extra=""){
+  const col=m.stance>=0.5?"var(--ok)":m.stance<=-0.5?"var(--bad)":"var(--accent)";
+  return `<div class="pick"><div class="sc" style="color:${col}">${m.score}</div><div style="flex:1"><b>${esc(x.name)}</b> <span class="muted num">${x.code}</span> ${x.mine?'<span class="tag">내 종목</span>':""}${x.themes.slice(0,2).map(t=>`<span class="tag">${esc(t)}</span>`).join("")}
+    <div class="lab" style="color:${col}">${esc(m.label)}${m.cat?` · ${esc(m.cat)}`:""}${extra}</div>
+    <ul>${topR(m).map(r=>`<li>${r.s>0?"✓":"✗"} ${esc(r.t)}</li>`).join("")}</ul></div></div>`;
+}
+function renderRule(S, D){
+  const ok=S.filter(x=>x.cov>=0.6);
+  const by=id=>ok.map(x=>({x,m:x.C.masters.find(m=>m.id===id)})).filter(o=>!(id!=="munger"&&o.x.C.veto)).sort((a,b)=>b.m.score-a.m.score);
+  const card=(id,title,desc)=>{ const L=by(id).slice(0,5);
+    return `<div class="card"><h3>${title} <small>${desc}</small></h3><span class="tag rule">원칙 기반</span>${L.map(o=>pickRow(o.x,o.m)).join("")||'<div class="empty">조건을 넘는 종목이 없습니다</div>'}</div>`; };
+  const common=ok.filter(x=>!x.C.veto&&x.C.masters.every(m=>m.score>=55)).sort((a,b)=>b.C.consensus-a.C.consensus).slice(0,6);
+  const avoid=S.filter(x=>x.C.veto).slice(0,8);
+  $("#rule").innerHTML=`<div class="grid3">
+    ${card("buffett","버핏의 원칙 상위 5","높고 꾸준한 ROE · 적은 부채 · 안전마진")}
+    ${card("lynch","린치의 원칙 상위 5","유형별 잣대 · 배당 조정 PEG")}
+    ${card("munger","멍거의 원칙 상위 5","훌륭한 기업 · 지불할 만한 가격")}
+  </div>
+  <div class="grid3" style="margin-top:12px">
+    <div class="card"><h3>세 대가 공통 픽 <small>세 점수 모두 55↑ · 거부권 없음</small></h3><span class="tag rule">원칙 기반</span>
+      ${common.map(x=>pickRow(x,{...x.C.masters[0],score:Math.round(x.C.masters.reduce((s,m)=>s+m.score,0)/3),label:x.C.final.t,R:x.C.masters.flatMap(m=>m.R),cat:null},` · 합의 ${Math.round((1-x.C.disagree)*100)}%`)).join("")||'<div class="empty">세 대가가 모두 동의하는 종목이 없습니다. 그 자체가 정보입니다: 지금 가격에서 확실한 후보가 없다는 뜻.</div>'}</div>
+    <div class="card"><h3>멍거가 피하는 종목 <small>역발상 거부권 (적자 · 과도한 부채 · 평범한 수익력에 비싼 값)</small></h3><span class="tag rule">원칙 기반</span>
+      ${avoid.map(x=>`<div class="pick"><div class="sc bad">✗</div><div style="flex:1"><b>${esc(x.name)}</b> <span class="muted num">${x.code}</span> ${x.mine?'<span class="tag">내 종목</span>':""}<ul>${x.C.masters[2].vetoes.map(v=>`<li>${esc(v)}</li>`).join("")}</ul></div></div>`).join("")||'<div class="empty">거부 사유가 나온 종목이 없습니다</div>'}</div>
+  </div>
+  <div class="why" style="margin-top:6px">채점 ${S.length}종목 (재무 자료 충분도 60% 미만 ${S.length-ok.length}종목은 상위 목록에서 제외) · 버핏·린치 목록은 멍거 거부권 종목 제외 · 국고채 금리 ${Advisor.DEFAULTS.bondYield}% 가정${D.demo?' · <b class="warnc">데모(가상) 재무</b>':""}</div>`;
+  // 테마
+  const T={}; for(const x of ok) for(const t of x.themes){ (T[t]=T[t]||[]).push(x); }
+  const realT={}; REAL.forEach(r=>r.themes.forEach(t=>realT[t]=(realT[t]||[]).concat(r.who)));
+  const rows=Object.entries(T).map(([t,L])=>({t,L,avg:L.reduce((s,x)=>s+x.C.consensus,0)/L.length,best:L.slice().sort((a,b)=>b.C.consensus-a.C.consensus)[0]})).sort((a,b)=>b.avg-a.avg);
+  const krMap={"금융":"금융","빅테크·플랫폼":"빅테크","정유·에너지":"에너지"};
+  $("#themes").innerHTML=`<div class="themes">${rows.map(r=>{ const pct=Math.round((r.avg+2)/4*100), col=r.avg>=0.3?"var(--ok)":r.avg<=-0.3?"var(--bad)":"var(--accent)", real=realT[krMap[r.t]];
+    return `<div class="theme"><b>${esc(r.t)}</b> <span class="muted">${r.L.length}종목</span><div class="bar2"><i style="width:${pct}%;background:${col}"></i></div>
+      <div class="why">평균 합의 <b style="color:${col}">${r.avg>=0?"+":""}${r.avg.toFixed(2)}</b> · 최고 ${esc(r.best.name)}(${esc(r.best.C.final.t)})${real?`<br><span class="ok">실제 보유와 겹침: ${esc([...new Set(real)].join(", "))}</span>`:""}</div></div>`; }).join("")}</div>
+    <div class="why" style="margin-top:6px">합의 = 세 대가 입장(−2~+2) 평균. '실제 보유와 겹침'은 버크셔·데일리 저널이 같은 업종(금융·빅테크·에너지)을 크게 들고 있다는 뜻이지, 그 한국 종목을 산다는 뜻이 아닙니다.</div>`;
+}
+async function run(force){
+  renderReal();
+  const U=universe(); $("#uniLead").innerHTML=`대상 ${U.length}종목: 미국→한국 연동 화면의 한국 종목 + 내 보유 종목. 지표(PER·PBR·EPS·BPS·배당)와 연간 재무(ROE·부채비율·영업이익률·EPS)만으로 채점합니다(차트·수급 제외).`;
+  if(!force){ try{ const c=JSON.parse(localStorage.getItem(CACHE_KEY)); if(c&&Date.now()-c.t<60*60e3&&c.n===U.length){ show(c.D,c.t); return; } }catch(e){} }
+  $("#rule").innerHTML='<div class="empty" id="prog">시세·재무 받는 중…</div>';
+  let D;
+  const live=onServer()||apiBase();
+  if(live){ try{ D=await fetchLive(U,(n,t)=>{ const p=$("#prog"); if(p) p.textContent=`시세·재무 받는 중 ${n}/${t}`; }); }catch(e){ D=demoData(U); D.err=/HTTP 404/.test(e.message)&&!onServer()?"Worker 가 예전 버전입니다. 저장소의 worker.js 로 다시 배포해 주세요(/api/fund 추가)":e.message; } }
+  else D=demoData(U);
+  const t=Date.now(); if(!D.demo) try{ localStorage.setItem(CACHE_KEY,JSON.stringify({t,n:U.length,D})); }catch(e){}
+  show(D,t);
+}
+function show(D,t){
+  const U=universe();
+  $("#srcPill").className="pill "+(D.demo?"demo":"ok");
+  $("#srcPill").textContent=D.demo?(D.err?`데모 데이터 (실데이터 실패: ${D.err})`:"데모 데이터 · 주가 아나운서 설정에서 '시세 중계 주소'를 넣으면 실데이터"):(onServer()?"실데이터 · 네이버 (PC 서버)":"실데이터 · Worker 중계");
+  $("#asOf").textContent="채점 "+new Date(t).toLocaleString("ko-KR",{timeZone:"Asia/Seoul",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"})+" KST · 1시간 보관";
+  renderRule(score(U,D),D);
+}
+$("#btnRun").onclick=()=>run(true);
+run(false);
+</script>
+</body>
+</html>

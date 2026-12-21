@@ -5,7 +5,7 @@
  * 이 Worker가 네이버 시세를 대신 받아 server.py 와 똑같은 형식(JSON)으로 돌려줍니다.
  *
  * 남용 방지
- *  - 허용 경로만: /api/quotes, /api/search, /api/detail, /api/ping, /api/yahoo, /api/kbars  (그 외 404)
+ *  - 허용 경로만: /api/quotes, /api/search, /api/detail, /api/fund, /api/ping, /api/yahoo, /api/kbars  (그 외 404)
  *  - /api/yahoo 는 미국→한국 연동 화면용. 정해진 미국 종목·지수·선물 목록과 한국 6자리코드.KS/.KQ 만 허용
  *  - 네이버의 정해진 주소(시세·검색·일봉·종목지표)만 호출 (임의 URL 중계 불가 = 오픈 프록시 아님)
  *  - 종목코드 형식 검사, 한 번에 최대 40종목
@@ -54,7 +54,7 @@ export default {
 
     const url = new URL(request.url);
     try {
-      if (url.pathname === "/api/ping") return json({ ok: true, server: "stock-announcer-worker", version: 4, uslink: true, advisor: true, usHot: usHot() }, 200, cors);
+      if (url.pathname === "/api/ping") return json({ ok: true, server: "stock-announcer-worker", version: 5, uslink: true, advisor: true, fund: true, usHot: usHot() }, 200, cors);
 
       // 미국·선물·환율 일봉/15분봉 (Yahoo) — 원본 JSON 그대로
       if (url.pathname === "/api/yahoo") {
@@ -90,6 +90,20 @@ export default {
         const errors = results.filter(r => r && r.__err).map(r => r.__err);
         const indices = url.searchParams.get("indices") === "1" ? await fetchIndices(ctx) : null;
         return json({ ok: quotes.length > 0 || codes.length === 0, source: "naver", time: Date.now(), quotes, indices, errors }, 200, cors);
+      }
+
+      // 투자 대가 픽 스크리닝: 지표 + 연간 재무만 (종목당 2회 호출, 무료 플랜 하위요청 50개 한도 → 20종목까지)
+      if (url.pathname === "/api/fund") {
+        const codes = (url.searchParams.get("codes") || "").split(",").map(s => s.trim()).filter(c => /^[0-9A-Za-z]{6}$/.test(c)).slice(0, 20);
+        const items = {};
+        await Promise.all(codes.map(async code => {
+          const it = items[code] = { code, info: {}, fin: null, errors: [] };
+          await Promise.all([
+            getText(INTEGRATION(code), ctx, 600).then(t => { it.info = parseIntegration(JSON.parse(t)).info; }).catch(e => it.errors.push("info: " + e.message)),
+            getText(FINANCE(code), ctx, 3600).then(t => { it.fin = parseFinance(JSON.parse(t)); }).catch(e => it.errors.push("fin: " + e.message)),
+          ]);
+        }));
+        return json({ ok: Object.values(items).some(r => Object.keys(r.info).length > 1 || r.fin), items }, 200, cors);
       }
 
       if (url.pathname === "/api/detail") {

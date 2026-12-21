@@ -333,6 +333,20 @@ def fetch_detail(code):
     return out
 
 
+def fetch_fund(code):
+    """투자 대가 픽 스크리닝용: 지표(PER/PBR/EPS/BPS/배당) + 연간 재무만. 일봉·수급은 받지 않아 가볍다"""
+    out = {"code": code, "info": {}, "fin": None, "errors": []}
+    try:
+        out["info"], _ = parse_integration(http_get(INTEGRATION.format(code=code), cache_sec=600))
+    except Exception as e:  # noqa
+        out["errors"].append(f"info: {e}")
+    try:
+        out["fin"] = parse_finance(http_get(FINANCE.format(code=code), cache_sec=3600))
+    except Exception as e:  # noqa
+        out["errors"].append(f"fin: {e}")
+    return out
+
+
 def search(q):
     items = []
     try:
@@ -424,6 +438,11 @@ class Handler(SimpleHTTPRequestHandler):
                                    "time": int(time.time() * 1000), "quotes": quotes,
                                    "indices": fetch_indices() if want_idx else None,
                                    "errors": errors})
+            if u.path == "/api/fund":
+                codes = [c.strip() for c in qs.get("codes", [""])[0].split(",") if c.strip()]
+                codes = [c for c in codes if c.isalnum() and len(c) == 6][:20]
+                items = {r["code"]: r for r in _pool.map(fetch_fund, codes)}
+                return self._json({"ok": any(r["info"] or r["fin"] for r in items.values()), "items": items})
             if u.path == "/api/search":
                 q = qs.get("q", [""])[0].strip()[:30]
                 return self._json({"ok": True, "items": search(q) if q else []})

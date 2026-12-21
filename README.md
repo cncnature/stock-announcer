@@ -176,6 +176,8 @@ Worker는 네이버의 정해진 시세·검색 주소만 호출하고(임의 �
 - 연간 재무는 `m.stock.naver.com/api/stock/{code}/finance/annual` **[추정: 비공식 API]** 에서 받습니다. 못 받으면 PER·EPS·BPS 만으로 계산하고 '자료 충분도'를 낮춥니다. 진단: `/api/raw?code=005930&kind=fin`
 - 설정 → **국고채 10년 금리(%)** 를 실제 금리에 맞춰 바꾸세요(기본 3.0).
 
+**🎩 대가 픽 화면** (`static/council.html`, 상단 '🎩 대가 픽' 버튼): ① 실제 공개 보유(버크셔 13F·데일리 저널 13F 스냅숏, 날짜·출처 표기, 린치는 공개 포트폴리오 없음) ② 원칙 기반 한국 픽(연동 화면 종목 + 내 보유를 `/api/fund` 지표·연간 재무로 채점: 대가별 상위 5, 세 대가 공통 픽, 멍거가 피하는 종목) ③ 테마별 평균 합의와 실제 보유 업종 겹침. 결과는 브라우저에 1시간 보관. 13F 스냅숏은 분기마다 `council.html` 의 `REAL` 을 손으로 갱신합니다.
+
 **Claude Code 에서 쓰기** (Everything Claude Code 식 skills · agents · commands 구조)
 ```
 .claude/skills/investor-council/SKILL.md   자문 절차·규칙 요약·출력 형식·일지(data/council-journal.md)
