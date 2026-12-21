@@ -22,7 +22,7 @@
   else root.Advisor = api;
 })(typeof self !== "undefined" ? self : this, function () {
   "use strict";
-  const VERSION = 1;
+  const VERSION = 2;
   const DEFAULTS = { bondYield: 3.0, discount: 10.0 };   // 국고채 10년 금리 가정(%) · 요구수익률(%) — 설정에서 바꿀 수 있음
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
   const isNum = v => typeof v === "number" && Number.isFinite(v);
@@ -67,9 +67,12 @@
     let gFwd = null;
     const estE = isNum(info.estEps) ? info.estEps : estimate(fin, ["EPS"]);
     if (isNum(estE) && eps > 0) gFwd = (estE / eps - 1) * 100;
-    // 둘 다 있으면 보수적으로 혼합(낮은 쪽 60% + 높은 쪽 40%)
-    const g = gHist != null && gFwd != null ? 0.6 * Math.min(gHist, gFwd) + 0.4 * Math.max(gHist, gFwd)
-      : gHist != null ? gHist : gFwd;
+    // 컨센서스(추정) 성장은 업황 급변기에 수백 %로 튀므로 ±50%로 자르고, 과거 성장과 보수적으로 혼합(낮은 쪽 60% + 높은 쪽 40%)
+    //   예) 삼성전자 2026.12 추정 EPS 45,308원 / 2025 실적 6,564원 = +590% → 그대로 쓰면 PEG 가 0.3 아래로 왜곡됨 [확인: 사용자 PC 실데이터]
+    const gF = gFwd == null ? null : clamp(gFwd, -50, 50);
+    const g = gHist != null && gF != null ? 0.6 * Math.min(gHist, gF) + 0.4 * Math.max(gHist, gF)
+      : gHist != null ? gHist : gF;
+    const boom = gFwd != null && gFwd >= 100;   // 추정 이익이 한 해에 2배 이상: 업황 정점 근처일 가능성
     const lossYears = (epsH.length ? epsH : niH).filter(v => v <= 0).length;
     const lastLoss = (epsH.length ? epsH : niH).slice(-1)[0] <= 0 || (isNum(eps) && eps <= 0);
     // 경기순환 판별: 이익 변동계수(CV) 0.6 초과 또는 적자·흑자 전환 이력
@@ -79,10 +82,15 @@
       const m = mean(e5), sd = Math.sqrt(mean(e5.map(v => (v - m) ** 2)));
       cyclical = (m > 0 && sd / m > 0.6) || (e5.some(v => v <= 0) && e5.some(v => v > 0));
     }
+    // 실적이 3년뿐이어도: 이익이 2.5배 이상 출렁이거나 영업이익률이 3배 이상 벌어지면(예: 2.5% → 13%) 업황 산업으로 본다
+    if (e5.length >= 3 && e5.every(v => v > 0) && Math.max(...e5) / Math.min(...e5) >= 2.5) cyclical = true;
+    if (opmH.length >= 3 && Math.min(...opmH) > 0 && Math.max(...opmH) / Math.min(...opmH) >= 3) cyclical = true;
+    if (boom && e5.length >= 2) cyclical = true;
+    const estPer = isNum(info.estPer) && info.estPer > 0 ? info.estPer : (isNum(estE) && estE > 0 && x.px > 0 ? x.px / estE : null);
     const per = isNum(info.per) && info.per > 0 && !(isNum(eps) && eps <= 0) ? info.per : null;
     return {
       roe, roeNow, roeMin, roeH, debt: debtH.slice(-1)[0] ?? null, debtH, opm: opmH.slice(-1)[0] ?? null, opmH,
-      eps, bps, gHist, gFwd, g: g == null ? null : clamp(g, -50, 80), lossYears, lastLoss, cyclical,
+      eps, bps, gHist, gFwd, g: g == null ? null : clamp(g, -50, 80), lossYears, lastLoss, cyclical, boom, estPer,
       per, pbr: isNum(info.pbr) ? info.pbr : null, div: isNum(info.div) ? info.div : 0, salesH,
       sales: salesH.slice(-1)[0] ?? null, years: roeH.length || epsH.length,
       coverage: [roe, per ?? (lastLoss ? 0 : null), (gHist ?? gFwd), debtH.length ? 1 : null, opmH.length ? 1 : null].filter(v => v != null).length / 5,
@@ -165,17 +173,22 @@
     else cat = "저성장주";
     pt(R, 0, `종목 유형: ${cat}${g != null ? ` (이익 성장률 약 ${f1(g)}%${F.gHist != null && F.gFwd != null ? `, 과거 ${f1(F.gHist)}% · 다음 해 추정 ${f1(F.gFwd)}%` : ""})` : ""}`);
     let pegy = null;
-    if (F.per && g != null && g + F.div > 0) {
+    if (cat === "경기순환주") {
+      // 린치: 경기순환주는 PEG 로 보지 않는다. 이익이 정점일 때 PER 이 가장 낮아 보인다 (One Up on Wall Street 7장)
+      pt(R, 0, "경기순환주는 PEG 로 평가하지 않음: 업황이 어디쯤인지가 핵심");
+      const lowPer = (F.per && F.per < 8) || (F.estPer && F.estPer < 8);
+      if (lowPer || F.boom) pt(R, -1, `${F.boom ? `다음 해 추정 이익 ${F.gFwd >= 0 ? "+" : ""}${Math.round(F.gFwd)}%` : ""}${F.boom && lowPer ? ", " : ""}${lowPer ? `${F.estPer && F.estPer < 8 ? "추정 " : ""}PER ${f1(F.estPer && F.estPer < 8 ? F.estPer : F.per)}배` : ""}: 이익 정점 근처일 수 있음(저PER 함정), 업황 꺾임 신호를 먼저 정할 것`);
+      else if (F.per && F.per > 30 && (F.opm ?? 99) < 5) pt(R, 1, `업황 바닥(영업이익률 ${f1(F.opm)}%)의 높은 PER ${f1(F.per)}배: 린치는 경기순환주를 이익이 나쁠 때 산다`);
+    } else if (F.per && g != null && g + F.div > 0) {
       pegy = F.per / (g + F.div);
       const s = pegy <= 0.5 ? 3 : pegy <= 0.67 ? 2 : pegy <= 1 ? 1 : pegy <= 1.5 ? -1 : -2;
       pt(R, s, `배당 조정 PEG ${pegy.toFixed(2)} (PER ${f1(F.per)} ÷ 성장 ${f1(g)}% + 배당 ${f1(F.div)}%): ${pegy <= 0.5 ? "성장 대비 매우 쌈" : pegy <= 1 ? "성장 대비 적정 이하" : pegy <= 1.5 ? "성장 대비 약간 비쌈" : "성장 대비 비쌈"}`);
     } else if (F.per && g != null) pt(R, -1, `이익이 줄고 있어 PEG 의미 없음 (성장 ${f1(g)}%)`);
-    if (g != null && g > 50) pt(R, -1, `성장률 ${f1(g)}%는 오래 지속되기 어렵다 (린치: 25% 넘는 고성장은 의심)`);
+    if (g != null && g > 50 && cat !== "경기순환주") pt(R, -1, `성장률 ${f1(g)}%는 오래 지속되기 어렵다 (린치: 25% 넘는 고성장은 의심)`);
     if (F.debt != null) {
       if (F.debt < 50) pt(R, 1, `부채비율 ${Math.round(F.debt)}%: 불황을 버틸 재무`);
       else if (F.debt > 150) pt(R, -1, `부채비율 ${Math.round(F.debt)}%: 어려울 때 빚이 발목`);
     }
-    if (cat === "경기순환주" && F.per && F.per < 8) pt(R, -1, `경기순환주의 낮은 PER ${f1(F.per)}배: 이익 정점일 수 있음(저PER 함정)`);
     if (cat === "고성장주" && F.per && F.per > 40) pt(R, -1, `고성장주라도 PER ${f1(F.per)}배는 높은 기대가 이미 반영`);
     if (cat === "저성장주") pt(R, F.div >= 3 ? 1 : -1, F.div >= 3 ? `저성장주지만 배당 ${f1(F.div)}%: 배당 보고 보유` : `저성장주에 배당도 ${f1(F.div)}%: 들고 있을 이유가 약함`);
     if (cat === "대형우량주(스탈워트)" && x.pnl != null && x.pnl >= 30) pt(R, 0, `스탈워트로 ${Math.round(x.pnl)}% 수익: 린치는 30~50% 오르면 일부 차익 후 다른 스탈워트로 교체`);
