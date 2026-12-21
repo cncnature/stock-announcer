@@ -1,0 +1,22 @@
+{
+ "asOf": "2026-12-21",
+ "label": "실데이터 (연동 있음 여부는 알 수 없음)",
+ "period": [
+  "20251229",
+  "20261218"
+ ],
+ "nDates": 120,
+ "nObs": 4680,
+ "acc": 57.46,
+ "accBase": 49.89,
+ "accSpx": 57.84,
+ "leakMismatch": 0,
+ "gate": {
+  "passed": 0,
+  "total": 3,
+  "vsSpx": false,
+  "brier": false,
+  "netOfCost": false
+ },
+ "note": "참고용 통계 검증이며 투자 자문이 아님"
+}
