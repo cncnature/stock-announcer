@@ -638,7 +638,9 @@ class DataSource:
 
 # ------------------------------------------------------------------ 데모 데이터 (네트워크 없이 전 과정 검증)
 class DemoSource(DataSource):
-    def __init__(self, seed=7):
+    def __init__(self, seed=7, link=1.0):
+        # link: 미국→한국 연동 강도 배율. 1.0 = 기존 데모 그대로, 0.0 = 연동이 전혀 없는 '무신호 시장'
+        #       (validation/walkforward.py 가 엔진이 없는 실력을 만들어 내지 않는지 시험할 때 쓴다)
         self.errors = []
         rnd = random.Random(seed)
         start = datetime(2024, 12, 2)
@@ -667,8 +669,8 @@ class DemoSource(DataSource):
             cl, op = [], []
             for i in range(len(days)):
                 us = mkt[i] + sum(F[t][i] for t in th) / len(th)   # 같은 날짜의 미국 세션 → 다음 한국 영업일
-                gap = load * us * 0.9 + rnd.gauss(0, .004)
-                intr = load * us * 0.15 + rnd.gauss(0, .014)
+                gap = load * us * 0.9 * link + rnd.gauss(0, .004)
+                intr = load * us * 0.15 * link + rnd.gauss(0, .014)
                 op.append(gap)
                 cl.append(gap + intr)
             self.K[c] = self._mk(cl, rnd, 50000, op, kr_shift=True)

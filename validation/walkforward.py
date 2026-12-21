@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+"""걷기(walk-forward) 검증 하네스 — uslink.py 엔진을 '과거의 매일 아침'에 돌려 보고 정직하게 채점한다.
+
+표준 라이브러리만 쓴다. 엔진 수식은 건드리지 않고 Engine._stock() 을 그대로 호출한다.
+
+무엇을 확인하나
+  1. 시점 누설 시험  : 예측일 이후 자료를 잘라 내거나 망가뜨려도 예측값이 소수점까지 같아야 한다.
+  2. 걷기 검증       : 과거 여러 날짜 T 에서 '그날 아침까지의 자료만으로' 예측 → 실제 결과와 비교.
+                       기준선 = 직전 250거래일 상승 비율(많은 쪽을 고르는 단순 규칙).
+  3. 신뢰구간        : 날짜 단위 이동 블록 부트스트랩(종목은 같은 날 함께 움직이므로 날짜가 독립 단위).
+                       시험이 3개라 단측 유의수준 0.05/3 으로 보정.
+  4. 무신호 대조     : 미국→한국 연동이 0인 가상 시장에서는 '실력 없음'이 나와야 한다.
+  5. 등급 검증       : 엔진이 매기는 A/B 등급이 정말 다음날 적중률을 가르는가.
+  6. 보류 구간표     : 확신이 낮은 날을 빼면 적중률이 오르는 대신 몇 %를 포기하는가 + 비용 뒤 수익.
+
+가상(데모) 데이터 결과는 '엔진이 거짓 실력을 만들지 않는가/누설이 없는가'만 보여 준다.
+실제 시장 실력은 --real (실데이터, 인터넷 필요) 로만 알 수 있다.
+
+사용법
+  python validation/walkforward.py --quick            # 1분 이내 스모크
+  python validation/walkforward.py                    # 가상 데이터 전체 (신호 있음 + 무신호)
+  python validation/walkforward.py --real             # 실데이터 (사용자 PC, 야후/네이버 접속 필요)
+"""
+import argparse
+import json
+import math
+import os
+import random
+import sys
+import time
+from concurrent.futures import ProcessPoolExecutor
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+
+import uslink  # noqa: E402
+
+ALPHA = 0.05 / 3          # 시험 3개(정확도 우위·Brier 이득·등급 분리) 보정한 단측 유의수준
+BASE_WIN = 250            # 기준선: 직전 250거래일 상승 비율
+BLOCK = 5                 # 부트스트랩 블록 길이(거래일)
+BOOT = 2000
+COST = 0.0027             # 왕복 비용 가정: 거래세 0.20%(코스닥 기준 상한) + 수수료 0.015%×2 + 슬리피지 약 0.04%
+THRESHOLDS = (0.0, 0.05, 0.10, 0.15, 0.20)
+
+# ---------------------------------------------------------------- 데이터 준비
+_G = {}
+
+
+def build_demo(seed, link):
+    src = uslink.DemoSource(seed=seed, link=link)
+    codes = [c for c, _, _ in uslink.KR_UNIVERSE]
+    us_syms = list(uslink.US_TICKERS) + list(uslink.MARKET)
+    U, K = src.fetch_all(us_syms, codes)
+    return src, U, K
+
+
+def _init_worker(seed, link, ncodes):
+    src, U, K = build_demo(seed, link)
+    _set(src, U, K, ncodes)
+
+
+def _set(src, U, K, ncodes=None):
+    _G["eng"] = uslink.Engine(src, "", demo=True)
+    _G["U"] = U
+    codes = list(K)
+    _G["K"] = {c: K[c] for c in (codes[:ncodes] if ncodes else codes)}
+
+
+def trunc(ser, before):
+    """before(YYYYMMDD) 이전 자료만 남긴 새 Series"""
+    return uslink.Series([(d, ser.o[d], ser.c[d]) for d in ser.dates if d < before], ser.meta)
+
+
+def poison(ser, frm, k=3.0):
+    """frm 이후 값을 k 배로 망가뜨린 새 Series (과거는 그대로)"""
+    return uslink.Series([(d, ser.o[d] * (k if d >= frm else 1), ser.c[d] * (k if d >= frm else 1)) for d in ser.dates],
+                         ser.meta)
+
+
+# ---------------------------------------------------------------- 한 날짜·한 종목
+def predict_one(eng, code, K, Ut, T, U):
+    """T(한국 거래일) 아침까지의 자료로 예측하고 실제 결과를 붙여 돌려준다. 계산 불가면 None.
+    엔진에는 항상 'T 이전 자료만 잘라 낸 것'(Kt, Ut)을 넘긴다 = 실제 운영 때와 같은 조건.
+    (엔진의 신규 상장 판정이 len(K.dates) 를 쓰므로 미래가 섞인 자료를 넘기면 학습 행 수가 달라진다.)
+    실제 결과(y)와 기준선만 전체 자료(K, U)에서 읽는다."""
+    kd = K.dates
+    if T not in K.c:
+        return None
+    i = kd.index(T)
+    if i < 3:
+        return None
+    prev = kd[i - 1]
+    sess = U["^GSPC"].last_before(T)
+    st = eng._stock(code, trunc(K, T), Ut, T, sess, 0.0, False)
+    if not st or st.get("needProxy") or st.get("young"):
+        return None
+    hist = [K.c[kd[j]] / K.c[kd[j - 1]] - 1 for j in range(max(1, i - BASE_WIN), i)]
+    bp = sum(1 for r in hist if r > 0) / len(hist) if hist else 0.5
+    o = K.o.get(T) or 0
+    return {"T": T, "code": code, "p": st["pUp"] / 100, "pg": st["pGap"] / 100, "bp": bp,
+            "y": 1 if K.c[T] / K.c[prev] - 1 > 0 else 0,
+            "yg": 1 if (o / K.c[prev] - 1 > 0) else 0,
+            "intra": (K.c[T] / o - 1) if o else 0.0, "grade": st["grade"], "n": st["n"]}
+
+
+def task(T):
+    eng, K, U = _G["eng"], _G["K"], _G["U"]
+    Ut = {s: trunc(v, T) for s, v in U.items()}
+    out = []
+    for c, ser in K.items():
+        try:
+            r = predict_one(eng, c, ser, Ut, T, U)
+        except Exception as e:  # noqa
+            r = None
+            out.append({"err": f"{c} {T}: {e}"})
+        if r:
+            out.append(r)
+    return out
+
+
+# ---------------------------------------------------------------- 시점 누설 시험
+PIT_KEYS = ("pUp", "pGap", "pUpNoFut", "expRet", "expGap", "grade", "n", "lastClose")
+
+
+def with_future(ser, T, k, factor=3.0):
+    """T 이전 자료 + (T 이후 처음 k 개 날짜를 factor 배로 오염시킨 행). k 는 len(K.dates)<500 판정이 바뀌지 않게 잡는다."""
+    rows = [(d, ser.o[d], ser.c[d]) for d in ser.dates if d < T]
+    rows += [(d, ser.o[d] * factor, ser.c[d] * factor) for d in ser.dates if d >= T][:k]
+    return uslink.Series(rows, ser.meta)
+
+
+def pit_check(eng, K, U, targets, codes):
+    """(1) 예측일 이후 값을 3배로 오염시켜도 예측이 소수점까지 같은가 (진짜 누설 시험)
+    (2) 참고: 전체 자료를 그대로 넘기면 달라지는가 (엔진의 len(K.dates)<500 규칙 때문 — 운영에선 미래가 없어 무해)"""
+    bad, n, full_diff, full_n = [], 0, 0, 0
+    for T in targets:
+        sess = U["^GSPC"].last_before(T)
+        Ut = {s: trunc(v, T) for s, v in U.items()}
+        Up = {s: poison(v, T) for s, v in U.items()}           # 미국 쪽은 길이 규칙이 없으므로 전부 오염
+        for c in codes:
+            ser = K[c]
+            Kt = trunc(ser, T)
+            base = eng._stock(c, Kt, Ut, T, sess, 0.0, False)
+            if not base or base.get("needProxy"):
+                continue
+            ln = len(Kt.dates)
+            k = 5 if ln >= 500 else max(0, min(5, 499 - ln))
+            other = eng._stock(c, with_future(ser, T, k), Up, T, sess, 0.0, False)
+            n += 1
+            for key in PIT_KEYS:
+                if base[key] != other[key]:
+                    bad.append(f"{c} {T}: {key} {base[key]} != {other[key]}")
+            for key in ("acc", "brier", "skill", "gapAcc"):
+                if base["oos"][key] != other["oos"][key]:
+                    bad.append(f"{c} {T}: oos.{key} 다름")
+            full = eng._stock(c, ser, U, T, sess, 0.0, False)
+            full_n += 1
+            if full and any(full[key] != base[key] for key in ("pUp", "n")):
+                full_diff += 1
+    return {"checked": n, "mismatch": len(bad), "detail": bad[:10], "fullDiff": full_diff, "fullN": full_n}
+
+
+# ---------------------------------------------------------------- 통계
+def block_boot_lower(series, rnd, alpha=ALPHA):
+    """날짜별 값 series 의 평균에 대한 이동 블록 부트스트랩. (평균, 단측 하한, 단측 상한)"""
+    n = len(series)
+    if n < 2 * BLOCK:
+        return None
+    means = []
+    nb = math.ceil(n / BLOCK)
+    for _ in range(BOOT):
+        s = 0.0
+        cnt = 0
+        for _b in range(nb):
+            st = rnd.randrange(0, n - BLOCK + 1)
+            seg = series[st:st + BLOCK]
+            s += sum(seg)
+            cnt += len(seg)
+        means.append(s / cnt)
+    means.sort()
+    lo = means[int(alpha * BOOT)]
+    hi = means[min(BOOT - 1, int((1 - alpha) * BOOT))]
+    return {"mean": sum(series) / n, "lo": lo, "hi": hi, "n": n}
+
+
+def mean(xs):
+    return sum(xs) / len(xs) if xs else None
+
+
+def analyse(recs):
+    by_d = {}
+    for r in recs:
+        by_d.setdefault(r["T"], []).append(r)
+    dates = sorted(by_d)
+    hit = lambda p, y, thr=.5: (p > thr) == (y == 1)  # noqa: E731
+    acc_diff, brier_gain, grade_sep = [], [], []
+    for d in dates:
+        rs = by_d[d]
+        m = mean([1.0 if hit(r["p"], r["y"]) else 0.0 for r in rs])
+        b = mean([1.0 if (r["bp"] >= .5) == (r["y"] == 1) else 0.0 for r in rs])
+        acc_diff.append((m - b) * 100)
+        bm = mean([(r["p"] - r["y"]) ** 2 for r in rs])
+        bb = mean([(r["bp"] - r["y"]) ** 2 for r in rs])
+        brier_gain.append((1 - bm / bb) * 100 if bb else 0.0)
+        ab = [1.0 if hit(r["p"], r["y"]) else 0.0 for r in rs if r["grade"] in ("A", "B")]
+        cc = [1.0 if hit(r["p"], r["y"]) else 0.0 for r in rs if r["grade"] == "C"]
+        if ab and cc:
+            grade_sep.append((mean(ab) - mean(cc)) * 100)
+    rnd = random.Random(20261221)
+    out = {"nDates": len(dates), "nObs": len(recs),
+           "acc": mean([1.0 if hit(r["p"], r["y"]) else 0.0 for r in recs]) * 100,
+           "accBase": mean([1.0 if (r["bp"] >= .5) == (r["y"] == 1) else 0.0 for r in recs]) * 100,
+           "gapAcc": mean([1.0 if hit(r["pg"], r["yg"]) else 0.0 for r in recs]) * 100,
+           "tests": {
+               "accLift": block_boot_lower(acc_diff, rnd),
+               "brierGain": block_boot_lower(brier_gain, rnd),
+               "gradeSep": block_boot_lower(grade_sep, rnd)}}
+    g = {}
+    for r in recs:
+        g.setdefault(r["grade"], []).append(r)
+    out["grades"] = {k: {"n": len(v), "share": len(v) / len(recs) * 100,
+                         "acc": mean([1.0 if hit(r["p"], r["y"]) else 0.0 for r in v]) * 100} for k, v in sorted(g.items())}
+    rows = []
+    for t in THRESHOLDS:
+        sel = [r for r in recs if abs(r["p"] - .5) >= t]
+        if not sel:
+            continue
+        longs = [r["intra"] for r in sel if r["p"] > .5 + t]
+        rows.append({"t": t, "cover": len(sel) / len(recs) * 100,
+                     "acc": mean([1.0 if hit(r["p"], r["y"]) else 0.0 for r in sel]) * 100,
+                     "base": mean([1.0 if (r["bp"] >= .5) == (r["y"] == 1) else 0.0 for r in sel]) * 100,
+                     "nLong": len(longs),
+                     "gross": mean(longs) * 100 if longs else None,
+                     "net": (mean(longs) - COST) * 100 if longs else None})
+    out["abstain"] = rows
+    return out
+
+
+def verdict(a, expect_signal):
+    t = a["tests"]
+    res = {}
+    for k in ("accLift", "brierGain"):
+        v = t[k]
+        res[k] = None if v is None else (v["lo"] > 0)
+    v = t["gradeSep"]
+    res["gradeSep"] = None if v is None else (v["lo"] > 0)
+    fa = a["grades"].get("A", {}).get("share", 0) + a["grades"].get("B", {}).get("share", 0)
+    res["abShare"] = fa
+    if expect_signal:
+        res["pass"] = bool(res["accLift"] and res["brierGain"])
+    else:
+        res["pass"] = (not res["accLift"]) and (not res["brierGain"])   # 무신호 시장: 통과 = 실력이 '없다'고 나옴
+    return res
+
+
+# ---------------------------------------------------------------- 실행
+def pick_targets(K, n, step):
+    ds = sorted(set.intersection(*[set(s.dates) for s in K.values()]))
+    ds = ds[-n:]
+    return ds[::step]
+
+
+def run_world(label, seed, link, args, real_ctx=None):
+    t0 = time.time()
+    if real_ctx:
+        src, U, K = real_ctx
+        _set(src, U, K, args.stocks)
+        targets = pick_targets(_G["K"], args.days, args.step)
+        recs = []
+        for T in targets:
+            recs += task(T)
+    else:
+        src, U, K = build_demo(seed, link)
+        _set(src, U, K, args.stocks)
+        targets = pick_targets(_G["K"], args.days, args.step)
+        with ProcessPoolExecutor(max_workers=args.workers, initializer=_init_worker,
+                                 initargs=(seed, link, args.stocks)) as ex:
+            recs = [r for part in ex.map(task, targets) for r in part]
+    errs = [r["err"] for r in recs if "err" in r]
+    recs = [r for r in recs if "err" not in r]
+    pit_t = sorted({targets[0], targets[len(targets) // 2], targets[-1]})
+    pit = pit_check(_G["eng"], _G["K"], _G["U"], pit_t, list(_G["K"])[:3])
+    a = analyse(recs)
+    a.update({"label": label, "link": link, "seed": seed, "targets": [targets[0], targets[-1]], "pit": pit,
+              "errors": errs[:5], "sec": round(time.time() - t0, 1)})
+    return a
+
+
+def f(v, d=2, sign=False):
+    if v is None:
+        return "n/a"
+    return f"{v:+.{d}f}" if sign else f"{v:.{d}f}"
+
+
+def render(results, args):
+    L = []
+    L.append("# 걷기 검증 결과 (자동 생성)\n")
+    L.append(f"- 실행: `python validation/walkforward.py {'--real' if args.real else ''}{' --quick' if args.quick else ''}`")
+    L.append(f"- 기준선: 직전 {BASE_WIN}거래일 상승 비율로 많은 쪽을 고르는 규칙 / 신뢰구간: 날짜 단위 이동 블록({BLOCK}일) 부트스트랩 {BOOT}회, 단측 유의수준 0.05/3")
+    L.append(f"- 비용 가정(왕복): {COST * 100:.2f}% (거래세 0.20% + 수수료 0.015%×2 + 슬리피지 약 0.04%)\n")
+    if not args.real:
+        L.append("> **주의: 가상 데이터 결과입니다.** 엔진이 없는 실력을 만들지 않는지, 시점 누설이 없는지만 보여 줍니다. 실제 시장 실력은 `--real` 로만 알 수 있습니다.\n")
+    for a in results:
+        sig = a["link"] != 0.0 or args.real
+        v = verdict(a, sig)
+        L.append(f"## {a['label']}\n")
+        L.append(f"예측일 {a['nDates']}일 × 종목 → 관측 {a['nObs']}건 ({a['targets'][0]}~{a['targets'][1]}), 소요 {a['sec']}초\n")
+        L.append(f"**시점 누설 시험**(예측일 이후 값을 3배로 오염): {a['pit']['checked']}건 비교, 불일치 {a['pit']['mismatch']}건 → {'통과' if a['pit']['mismatch'] == 0 else '실패'}")
+        for d in a["pit"]["detail"]:
+            L.append(f"  - {d}")
+        L.append(f"  - 참고: 미래가 섞인 전체 자료를 그대로 넘겼을 때 결과가 달라진 건수 {a['pit']['fullDiff']}/{a['pit']['fullN']}. 엔진의 신규 상장 판정(기록 500일 미만이면 처음 5일 제외)이 전체 기록 길이를 쓰기 때문입니다. 운영에서는 미래 자료가 없어 무해하지만 백테스트에서는 이 하네스처럼 잘라서 넘겨야 합니다.")
+        L.append("")
+        L.append(f"방향 적중률 {f(a['acc'])}% / 기준선 {f(a['accBase'])}% / 시가 갭 방향 {f(a['gapAcc'])}%\n")
+        L.append("| 시험 | 평균 | 단측 하한(보정) | 판정 |\n|---|---|---|---|")
+        names = {"accLift": "적중률 − 기준선 (%p)", "brierGain": "Brier 이득 (%)", "gradeSep": "A·B 등급 − C 등급 적중률 (%p)"}
+        for k in ("accLift", "brierGain", "gradeSep"):
+            t = a["tests"][k]
+            if t is None:
+                L.append(f"| {names[k]} | n/a | n/a | 표본 부족 |")
+            else:
+                L.append(f"| {names[k]} | {f(t['mean'], 2, True)} | {f(t['lo'], 2, True)} | {'하한 > 0 (실력 있음)' if t['lo'] > 0 else '하한 ≤ 0 (실력 입증 못함)'} |")
+        L.append("")
+        L.append("| 등급 | 비중 % | 적중률 % |\n|---|---|---|")
+        for k, g in a["grades"].items():
+            L.append(f"| {k} | {f(g['share'], 1)} | {f(g['acc'])} |")
+        L.append("")
+        L.append("| 확신 컷(\\|p−0.5\\|≥) | 판단한 비율 % (나머지는 보류) | 적중률 % | 같은 날 기준선 % | 매수 건수 | 시가→종가 평균 % | 비용 뒤 % |\n|---|---|---|---|---|---|---|")
+        for r in a["abstain"]:
+            L.append(f"| {r['t']:.2f} | {f(r['cover'], 1)} | {f(r['acc'])} | {f(r['base'])} | {r['nLong']} | {f(r['gross'], 3, True)} | {f(r['net'], 3, True)} |")
+        L.append("")
+        if sig:
+            L.append(f"**종합**: {'통과' if v['pass'] else '미통과'} — 적중률 우위와 Brier 이득의 하한이 모두 0을 넘어야 통과.\n")
+        else:
+            L.append(f"**종합**: {'통과' if v['pass'] else '실패(가짜 실력 발생)'} — 연동 0 시장에서는 두 하한이 모두 0 이하여야 통과. A·B 등급 비중 {f(v['abShare'], 1)}% 는 우연히 붙은 등급(거짓 양성)입니다.\n")
+        if a["errors"]:
+            L.append("오류 예시: " + "; ".join(a["errors"]) + "\n")
+    L.append("## 해석 시 주의\n")
+    L.append("- 비용 뒤 수익이 음수면 '맞히는 것'과 '돈이 되는 것'이 다르다는 뜻입니다. 자동매매 연결 전에는 실데이터에서 비용 뒤 하한이 0을 넘는지 먼저 봐야 합니다.")
+    L.append("- 선물 보정(fut)은 과거 값이 없어 0으로 둡니다. 프리마켓 시세도 과거 자료가 없어 이 검증에 포함되지 않습니다(전향 기록 필요).")
+    L.append("- 엔진은 가격 범위(p10~p90)를 내놓지 않으므로 범위 포함률은 아직 검증 대상이 아닙니다.")
+    L.append("- 종목 수가 많아도 같은 날 종목들은 함께 움직이므로 독립 표본이 아닙니다. 그래서 날짜 단위로 신뢰구간을 계산했습니다.")
+    L.append("- 이 문서는 참고 자료이며 투자 자문이 아닙니다.")
+    return "\n".join(L) + "\n"
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--quick", action="store_true", help="빠른 스모크 (예측일 8일, 종목 8개)")
+    ap.add_argument("--real", action="store_true", help="실데이터 사용 (야후·네이버 접속 필요)")
+    ap.add_argument("--days", type=int, default=120, help="최근 며칠 구간에서 예측일을 고를지")
+    ap.add_argument("--step", type=int, default=2, help="예측일 간격(거래일)")
+    ap.add_argument("--stocks", type=int, default=None, help="종목 수 제한")
+    ap.add_argument("--workers", type=int, default=2)
+    ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--out", default=os.path.join(HERE, "RESULTS.md"))
+    args = ap.parse_args()
+    if args.quick:
+        args.days, args.step, args.stocks = 24, 3, args.stocks or 8
+    results = []
+    if args.real:
+        import server  # noqa: E402  (실데이터 수집기: 야후·네이버)
+        src = uslink.DataSource(server.http_get, server.parse_bars, os.path.join(server.DATA, "cache"))
+        codes = [c for c, _, _ in uslink.KR_UNIVERSE]
+        U, K = src.fetch_all(list(uslink.US_TICKERS) + list(uslink.MARKET), codes)
+        if not U.get("^GSPC") or not K:
+            sys.exit("실데이터를 받지 못했습니다: " + "; ".join(src.errors[:5]))
+        results.append(run_world("실데이터 (연동 있음 여부는 알 수 없음)", 0, 1.0, args, real_ctx=(src, U, K)))
+    else:
+        results.append(run_world("가상 시장 A — 연동 있음 (link=1.0)", args.seed, 1.0, args))
+        results.append(run_world("가상 시장 B — 연동 없음 (link=0.0, 무신호 대조)", args.seed, 0.0, args))
+    md = render(results, args)
+    with open(args.out, "w", encoding="utf-8") as fh:
+        fh.write(md)
+    with open(os.path.splitext(args.out)[0] + ".json", "w", encoding="utf-8") as fh:
+        json.dump(results, fh, ensure_ascii=False, indent=1)
+    print(md)
+    # 종료 코드: 시점 누설이 있으면 항상 1. 가상 시장 판정(실력 있음/없음)은 전체 실행에서만 따진다(--quick 은 표본 부족).
+    leak = any(a["pit"]["mismatch"] for a in results)
+    wrong = (not args.real and not args.quick) and any(not verdict(a, a["link"] != 0.0)["pass"] for a in results)
+    sys.exit(1 if (leak or wrong) else 0)
+
+
+if __name__ == "__main__":
+    main()
