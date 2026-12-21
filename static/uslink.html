@@ -26,6 +26,7 @@ header{position:sticky;top:0;z-index:5;background:rgba(8,11,18,.94);backdrop-fil
 .logo small{font-weight:500;color:var(--muted);font-size:11.5px;letter-spacing:.4px}
 .pill{padding:4px 10px;border-radius:99px;background:var(--panel2);border:1px solid var(--line);font-size:12px;white-space:nowrap}
 .pill.ok{border-color:rgba(60,207,145,.45);color:var(--ok)} .pill.warn{border-color:rgba(245,159,69,.5);color:var(--warn)} .pill.demo{border-color:rgba(245,196,81,.5);color:var(--accent)}
+a.pill{text-decoration:none}.pill.verify{border-color:rgba(245,159,69,.6);color:var(--warn);font-weight:700}
 .spacer{flex:1}
 .btn{border:1px solid var(--line2);background:var(--panel2);padding:6px 11px;border-radius:9px;cursor:pointer;white-space:nowrap;text-decoration:none;color:var(--text);font-size:12.5px}
 .btn:hover{border-color:#41507a}.btn.primary{background:var(--accent);border-color:var(--accent);color:#111;font-weight:700}
@@ -113,6 +114,7 @@ svg text{font-family:var(--mono);font-size:10px;fill:var(--muted)}
     <span class="pill" id="pSess">미국 세션 -</span>
     <span class="pill" id="pTarget">예측 대상 -</span>
     <span class="pill" id="pSrc">연결 중</span>
+    <a class="pill verify" href="https://github.com/cncnature/stock-announcer/tree/main/validation" target="_blank" rel="noopener" title="실제 시장에서의 성능을 아직 검증하고 있습니다. 매수·매도의 근거나 자동매매에 쓰지 마세요. 눌러서 검증 방법과 결과 보기">🧪 검증 중</a>
     <span class="pill num muted" id="pGen">-</span>
     <div class="spacer"></div>
     <button class="btn" id="bApi" title="Cloudflare Worker 시세 중계 주소 (휴대폰용)">⚙ 중계</button>
@@ -121,7 +123,7 @@ svg text{font-family:var(--mono);font-size:10px;fill:var(--muted)}
     <button class="btn" id="bRefresh">↻ 다시 계산</button>
     <a class="btn" href="index.html">🎙 주가 아나운서로</a>
   </div>
-  <p class="disc">⚠ 이 화면의 확률·순위는 과거 미국-한국 일별 등락의 <b>통계적 관계로 계산한 참고치</b>이며 투자 권유나 수익 보장이 아닙니다. 실적·공시·수급 같은 개별 사건은 반영하지 않습니다. 투자 판단과 책임은 본인에게 있습니다.</p>
+  <p class="disc">🧪 <b>검증 중</b> — 이 예측이 실제 시장에서 통하는지 아직 확인하는 단계입니다. 매수·매도 근거나 자동매매에 쓰지 마세요. ⚠ 이 화면의 확률·순위는 과거 미국-한국 일별 등락의 <b>통계적 관계로 계산한 참고치</b>이며 투자 권유나 수익 보장이 아닙니다. 실적·공시·수급 같은 개별 사건은 반영하지 않습니다. 투자 판단과 책임은 본인에게 있습니다.</p>
 </header>
 <main id="main">
   <div class="loading"><div class="spin"></div>미국 종목 40여 개와 한국 종목의 2년치 일봉을 맞춰 계산하고 있습니다 (처음 한 번은 20~40초)…</div>
