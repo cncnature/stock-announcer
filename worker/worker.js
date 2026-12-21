@@ -28,6 +28,7 @@ const NEW_INDEX = code => `https://polling.finance.naver.com/api/realtime/domest
 const SEARCH = q => `https://ac.stock.naver.com/ac?q=${encodeURIComponent(q)}&target=stock`;
 const FCHART = code => `https://fchart.stock.naver.com/sise.nhn?symbol=${code}&timeframe=day&count=260&requestType=0`;
 const INTEGRATION = code => `https://m.stock.naver.com/api/stock/${code}/integration`;
+const FINANCE = code => `https://m.stock.naver.com/api/stock/${code}/finance/annual`;
 const FRGN = (code, page) => `https://finance.naver.com/item/frgn.naver?code=${code}&page=${page}`;
 const CACHE_SEC = 2;
 // 미국→한국 연동(uslink)용 Yahoo 차트 (비공식). 허용 심볼만 중계
@@ -53,7 +54,7 @@ export default {
 
     const url = new URL(request.url);
     try {
-      if (url.pathname === "/api/ping") return json({ ok: true, server: "stock-announcer-worker", version: 2, uslink: true }, 200, cors);
+      if (url.pathname === "/api/ping") return json({ ok: true, server: "stock-announcer-worker", version: 3, uslink: true, advisor: true }, 200, cors);
 
       // 미국·선물·환율 일봉/15분봉 (Yahoo) — 원본 JSON 그대로
       if (url.pathname === "/api/yahoo") {
@@ -98,6 +99,7 @@ export default {
         await Promise.all([
           getText(FCHART(code), ctx, 300).then(t => { out.bars = parseBars(t); }).catch(e => out.errors.push("chart: " + e.message)),
           getText(INTEGRATION(code), ctx, 60).then(t => { const r = parseIntegration(JSON.parse(t)); out.info = r.info; out.flows = r.flows; }).catch(e => out.errors.push("info: " + e.message)),
+          getText(FINANCE(code), ctx, 3600).then(t => { out.fin = parseFinance(JSON.parse(t)); }).catch(e => out.errors.push("fin: " + e.message)),
         ]);
         // 외국인·기관 일별 순매매 (약 40거래일)
         try {
@@ -191,6 +193,22 @@ const INFO_KEYS = {
   hi52: [["highPriceOf52Weeks"], ["52주 최고"]], lo52: [["lowPriceOf52Weeks"], ["52주 최저"]],
   estPer: [["cnsPer"], ["추정PER"]], estEps: [["cnsEps"], ["추정EPS"]],
 };
+// 연간 재무 (server.py parse_finance 와 같은 결과): {periods:[{key,title,est}], rows:{제목:[값...]}}
+function parseFinance(d) {
+  const fi = d && typeof d.financeInfo === "object" && d.financeInfo ? d.financeInfo : d;
+  if (!fi || typeof fi !== "object") return null;
+  const titles = (fi.trTitleList || []).filter(t => t && typeof t === "object" && t.key);
+  if (!titles.length) return null;
+  const periods = titles.map(t => ({ key: String(t.key), title: String(t.title || t.key), est: String(t.isConsensus || "N").toUpperCase() === "Y" }));
+  const rows = {};
+  for (const r of fi.rowList || []) {
+    if (!r || typeof r !== "object" || !r.title) continue;
+    const cols = r.columns || {};
+    rows[String(r.title).trim()] = periods.map(p => { const c = cols[p.key]; return c && typeof c === "object" && c.value != null ? num(String(c.value)) : null; });
+  }
+  return Object.keys(rows).length ? { periods, rows } : null;
+}
+
 function parseIntegration(d) {
   const info = {}, text = {}, flows = [];
   for (const it of d.totalInfos || []) {

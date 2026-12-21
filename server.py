@@ -251,6 +251,32 @@ def parse_integration(d):
 
 
 FRGN = "https://finance.naver.com/item/frgn.naver?code={code}&page={page}"
+# 연간 재무(매출·영업이익·ROE·부채비율·EPS 등 최근 3~4년 + 추정 1~2년). 투자 대가 원탁회의(advisor-engine.js)가 사용  [추정: 필드명 변동 가능]
+FINANCE = "https://m.stock.naver.com/api/stock/{code}/finance/annual"
+
+
+def parse_finance(d):
+    """{financeInfo:{trTitleList:[{key,title,isConsensus}], rowList:[{title, columns:{key:{value}}}]}}
+    → {periods:[{key,title,est}], rows:{제목:[값...]}} (값은 숫자 또는 None, periods 순서와 같음)"""
+    fi = d.get("financeInfo") if isinstance(d, dict) and isinstance(d.get("financeInfo"), dict) else d
+    if not isinstance(fi, dict):
+        return None
+    titles = [t for t in (fi.get("trTitleList") or []) if isinstance(t, dict) and t.get("key")]
+    if not titles:
+        return None
+    periods = [{"key": str(t["key"]), "title": str(t.get("title") or t["key"]),
+                "est": str(t.get("isConsensus") or "N").upper() == "Y"} for t in titles]
+    rows = {}
+    for r in fi.get("rowList") or []:
+        if not isinstance(r, dict) or not r.get("title"):
+            continue
+        cols = r.get("columns") or {}
+        vals = []
+        for p in periods:
+            c = cols.get(p["key"])
+            vals.append(num(str(c.get("value"))) if isinstance(c, dict) and c.get("value") is not None else None)
+        rows[str(r["title"]).strip()] = vals
+    return {"periods": periods, "rows": rows} if rows else None
 
 
 def parse_frgn(html):
@@ -284,6 +310,10 @@ def fetch_detail(code):
         out["info"], out["flows"] = parse_integration(http_get(INTEGRATION.format(code=code), cache_sec=60))
     except Exception as e:  # noqa
         out["errors"].append(f"info: {e}")
+    try:
+        out["fin"] = parse_finance(http_get(FINANCE.format(code=code), cache_sec=3600))
+    except Exception as e:  # noqa
+        out["errors"].append(f"fin: {e}")
     # 외국인·기관 일별 순매매 (최근 약 40거래일). 성공하면 flows 를 이 데이터로 교체
     frgn = []
     for page in (1, 2):
@@ -404,6 +434,9 @@ class Handler(SimpleHTTPRequestHandler):
                     return self._json({"ok": False, "error": "bad code"}, 400)
                 if kind == "info":
                     return self._json({"ok": True, "url": INTEGRATION.format(code=code), "raw": http_get(INTEGRATION.format(code=code))})
+                if kind == "fin":
+                    raw = http_get(FINANCE.format(code=code))
+                    return self._json({"ok": True, "url": FINANCE.format(code=code), "parsed": parse_finance(raw), "raw": raw})
                 if kind == "frgn":
                     t = http_get(FRGN.format(code=code, page=1), as_json=False)
                     return self._json({"ok": True, "parsed": parse_frgn(t)[:5], "raw_tail": t[-4000:]})

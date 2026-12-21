@@ -157,6 +157,14 @@ footer{color:var(--muted);font-size:11px;text-align:center;padding:10px 18px 30p
 .dt-stop.v-reset b{color:var(--text)}
 .dt-stop.v-hold{border-color:var(--ok);background:rgba(60,207,145,.08)} .dt-stop.v-hold b{color:var(--ok)}
 .r-hold{color:var(--ok)} .r-cut{color:#ff9b7a}
+.adv-ms{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px;margin-top:8px}
+.adv-m{background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:10px 12px}
+.adv-m .hd{display:flex;justify-content:space-between;align-items:baseline;gap:6px}.adv-m .hd b{font-size:15px}
+.adv-m .lab{font-size:13px;font-weight:700;margin:4px 0 6px}.adv-m ul{margin:0;padding-left:0;list-style:none;font-size:12px;line-height:1.6}
+.adv-m q{display:block;font-size:11px;color:var(--muted);margin-top:6px}
+.adv-g{height:6px;border-radius:3px;background:var(--line);overflow:hidden;margin-top:4px}.adv-g i{display:block;height:100%}
+.adv-b{font-size:13px;line-height:1.6;margin:0;padding-left:0;list-style:none}.adv-b li{margin-bottom:4px}
+.adv-j{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:6px}.adv-j input{flex:1;min-width:160px}
 .dt-plan{width:100%;border-collapse:collapse;font-size:13px}.dt-plan th,.dt-plan td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}.dt-plan th{font-size:11px;color:var(--muted);font-weight:600}
 .vp-wrap{margin-top:10px;background:var(--panel2);border-radius:10px;padding:10px 12px}
 .vp-head{font-size:11px;margin-bottom:6px}
@@ -288,6 +296,7 @@ footer{color:var(--muted);font-size:11px;text-align:center;padding:10px 18px 30p
   </div>
 </dialog>
 
+<script src="advisor-engine.js?v=1"></script>
 <script>
 "use strict";
 /* =====================================================================
@@ -306,6 +315,7 @@ const DEFAULT_SETTINGS = {
   budgetPerHour: 20,          // 시간당 음성 알림 상한(긴급 제외)
   fuseMs: 1500,               // 이 시간 안에 생긴 알림은 한 문장으로 묶음
   briefMin: 30,               // 정기 브리핑 간격(분), 0 = 끔
+  bondYield: 3.0,             // 투자 대가 원탁회의: 버핏 이익수익률 비교용 국고채 10년 금리(%)
   schedule: true,             // 장 시작·마감 등 세션 안내
   schedulePre: true,          // 5~10분 전 예고 안내
   marketOnly: true,           // 장 시간(08:00~20:00 평일)에만 음성
@@ -514,7 +524,7 @@ const Announcer = {
     if(urgent){ speechSynthesis.cancel(); this.queue.unshift(item); this.speaking=false; } else this.queue.push(item);
     this.next();
   },
-  say(text, opt={}){ this.queue.push({text, dir:opt.dir||0, prio:opt.prio||1, mag:0}); this.next(); },
+  say(text, opt={}){ this.queue.push({text, dir:opt.dir||0, prio:opt.prio||1, mag:0, pitch:opt.pitch}); this.next(); },
   /* 장시간 실행 안정화 (v1.2)
      - 크롬/엣지는 SpeechSynthesisUtterance 가 가비지 컬렉션되면 onend 가 영영 안 와서
        "말하는 중" 상태로 굳어 이후 모든 안내가 막히는 버그가 있음 → 참조 보관 + 감시 타이머
@@ -546,7 +556,7 @@ const Announcer = {
         if(i>=parts.length){ this.done(gen); return; }
         const u = new SpeechSynthesisUtterance(parts[i].trim());
         u.lang="ko-KR"; if(useVoice && this.voice) u.voice=this.voice;
-        u.rate=S().rate; u.pitch=S().pitch; u.volume=S().volume;
+        u.rate=S().rate; u.pitch=item.pitch!=null?Math.max(0.1,Math.min(2,S().pitch*item.pitch)):S().pitch; u.volume=S().volume;
         u.onend=()=>{ if(gen!==this.gen) return; this.failCount=0; this.lastSpokeAt=Date.now(); i++; speakPart(useVoice); };
         u.onerror=(e)=>{
           if(gen!==this.gen) return;
@@ -1079,7 +1089,11 @@ const Detail = {
     let hr=30+Math.random()*20, fs=Math.random()<.5?1:-1; const flows=[];
     for(let i=bars.length-1;i>=bars.length-40;i--){ if(Math.random()<.25) fs=-fs; const f=fs*Math.round(5e4+Math.random()*3e5), ins=Math.round((Math.random()-.5)*4e5);
       flows.push({date:bars[i].d, close:bars[i].c, volume:bars[i].v, foreign:f, inst:ins, holdRate:+(hr).toFixed(2)}); hr-=f/5e7; }
-    return {ok:true, demo:true, code, bars, flows, flowSource:"demo",
+    const roe0=4+Math.random()*20, gr=-0.05+Math.random()*0.3, yrs=["2022","2023","2024","2025","2026E"], eps0=last/(10+Math.random()*15);
+    const fin={periods:yrs.map(y=>({key:y,title:y,est:/E/.test(y)})), rows:{
+      "EPS":yrs.map((y,i)=>Math.round(eps0*Math.pow(1+gr,i-3))), "ROE":yrs.map(()=>+(roe0+(Math.random()-.5)*4).toFixed(2)),
+      "부채비율":yrs.map(()=>+(30+Math.random()*120).toFixed(1)), "영업이익률":yrs.map(()=>+(3+Math.random()*20).toFixed(1))}};
+    return {ok:true, demo:true, code, bars, flows, flowSource:"demo", fin,
       info:{per:8+Math.random()*20, estPer:7+Math.random()*15, pbr:0.6+Math.random()*2, eps:last/12, bps:last/1.3, div:Math.random()*3, foreignRate:hr, text:{mcap:"(데모)"}}};
   },
   /* 일봉 + 실시간 현재가 합치기: 오늘 봉이 있으면 갱신, 없으면 추가 */
@@ -1167,6 +1181,8 @@ const Detail = {
 
     ${this.stopHtml(h,A)}
 
+    ${this.councilHtml(h,A,d)}
+
     <h4>가격 흐름 (최근 120거래일 · 20일선 <span style="color:#f5c451">━</span> 60일선 <span style="color:#c77dff">━</span>${h.avg?' · 평균가 <span style="color:#3ccf91">┅</span>':""})</h4>
     <div class="fig" id="dtChart" style="min-height:260px"><svg></svg></div>
 
@@ -1238,7 +1254,59 @@ const Detail = {
     if($("#dtApplyStop2")) $("#dtApplyStop2").onclick=()=>ap("stop",this.S2.stop);
     $("#dtSayStop").onclick=()=>{ if(!Announcer.enabled) setVoice(true); Announcer.say(this.stopSpeech(h,A),{dir:-1,prio:2}); };
     if($("#dtApplyTgt")) $("#dtApplyTgt").onclick=()=>ap("target",A.target);
+    this.councilBind(h,A);
   },
+  /* ---------- 투자 대가 원탁회의 (advisor-engine.js) ----------
+     버핏·린치·멍거 원칙 채점 + 멍거 역발상 거부권 + 내 행동 편향 + 기술적 손절 판단과의 시간 지평 분리 + 의사결정 일지 */
+  journal(){ try{ return JSON.parse(localStorage.getItem("advisor.journal")||"[]"); }catch(e){ return []; } },
+  saveJournal(j){ localStorage.setItem("advisor.journal", JSON.stringify(j.slice(-500))); },
+  councilHtml(h,A,d){
+    if(typeof Advisor==="undefined") return "";
+    const port=UI.portfolio.eval, J=this.journal(), last=J.filter(e=>e.code===h.code).slice(-1)[0];
+    const C=this.C=Advisor.council({px:A.px, avg:h.avg, qty:h.qty, stop:h.stop, target:h.target, pnl:A.pnl,
+      weight: port&&h.qty ? A.px*h.qty/port : null, info:d.info||{}, fin:d.fin||null,
+      tech:{ret5:A.ret5, ret20:A.ret20, ret60:A.ret60, rsi:A.rsi, ma20:A.ma20, volX:A.volX},
+      stopScore:this.S2?.score, lastDecision:last||null, bondYield:S().bondYield});
+    const F=C.F, P=Fmt.pct, col=s=>s>=0.5?"var(--ok)":s<=-0.5?"#ff9b7a":"var(--accent)";
+    const ms=C.masters.map(m=>`<div class="adv-m"><div class="hd"><b>${esc(m.name)}</b><span class="num" style="color:${col(m.stance)}">${m.score}점</span></div>
+      <div class="adv-g"><i style="width:${m.score}%;background:${col(m.stance)}"></i></div>
+      <div class="lab" style="color:${col(m.stance)}">${esc(m.label)}</div>
+      <ul>${m.R.map(r=>`<li class="${r.s>0?"r-hold":r.s<0?"r-cut":""}">${r.s>0?"✓ +"+r.s:r.s<0?"✗ "+r.s:"•"} ${esc(r.t)}</li>`).join("")}</ul>
+      ${m.drill?`<div class="muted" style="font-size:12px;margin-top:6px">🗒 ${esc(m.drill)}</div>`:""}
+      <q>${esc(m.quote)}</q></div>`).join("");
+    const g=Advisor.grade(J, c=>UI.quotes[c]?.price), mine=g.rows.filter(r=>r.code===h.code).slice(-5).reverse();
+    const pctH=n=>g.n?Math.round(n/g.n*100)+"%":"-";
+    return `<h4>투자 대가 원탁회의 <small class="muted">(버핏 · 린치 · 멍거 원칙을 규칙으로 옮긴 자가 자문, 참고용)</small> <button class="btn sm" id="dtSayCouncil">🗣 회의 듣기</button></h4>
+    <div class="dt-stop ${C.final.c==="up"?"v-hold":C.final.c==="down"?"v-cut":"v-reduce"}"><div><div class="k">원탁회의 결론</div><b>${esc(C.final.t)}</b>
+      <span class="num">합의 ${Math.round((1-C.disagree)*100)}% · 확신 ${Math.round(C.conf*100)}%</span></div><p>${esc(C.final.d)}${C.devil?`<br><span class="muted">반대 의견(${esc(C.devil.who)}): ${esc(C.devil.t)}</span>`:""}</p></div>
+    ${C.horizon?`<div class="dt-card" style="margin-top:8px"><div class="k">처방 · 장기 가치 판단 × 차트 손절 판단</div><div class="v" style="font-size:16px">${esc(C.horizon.t)}</div><div class="s">${esc(C.horizon.d)}</div></div>`:""}
+    <div class="adv-ms">${ms}</div>
+    <div class="dt-grid" style="margin-top:8px">
+      <div class="dt-card" style="grid-column:span 2"><div class="k">내 판단 습관 점검 (멍거, 오판의 심리학)</div>
+        ${C.biases.length?`<ul class="adv-b">${C.biases.map(b=>`<li><b>${esc(b.name)}</b> · ${esc(b.txt)}<br><span class="r-hold">→ ${esc(b.fix)}</span></li>`).join("")}</ul>`:`<div class="s">지금 보유 상황에서 두드러진 편향 신호는 없습니다.</div>`}</div>
+      <div class="dt-card"><div class="k">쓴 재무 자료</div><div class="s">ROE ${F.roe!=null?F.roe.toFixed(1)+"%":"-"} · 부채비율 ${F.debt!=null?Math.round(F.debt)+"%":"-"} · 영업이익률 ${F.opm!=null?F.opm.toFixed(1)+"%":"-"}<br>
+        이익 성장 ${F.g!=null?F.g.toFixed(1)+"%":"-"} · PER ${F.per?F.per.toFixed(1):"-"} · 배당 ${F.div.toFixed(1)}%<br>연간 실적 ${F.years||0}년치 · 자료 충분도 ${Math.round(F.coverage*100)}%${d.fin?"":" (연간 재무 못 받음)"}${C.masters[0].iv?`<br>버핏식 적정가치 ≈ ${Fmt.won(C.masters[0].iv)}원`:""}</div></div>
+    </div>
+    <h4 style="margin-top:12px">의사결정 일지 <small class="muted">(결정을 남기면 28일 뒤부터 대가들의 판단을 실제 결과로 채점합니다)</small></h4>
+    <div class="adv-j"><input id="advNote" placeholder="이유 한 줄 (예: 수주 증가, 2분 설명)"> ${["매수·추가","보유","일부 매도","전량 매도","관망"].map(x=>`<button class="btn sm" data-dec="${x}">${x}</button>`).join("")}</div>
+    ${mine.length?`<table class="dt-plan" style="margin-top:6px"><thead><tr><th>날짜</th><th>내 결정</th><th>그때 결론</th><th>기록가 → 지금</th></tr></thead><tbody>
+      ${mine.map(r=>`<tr><td>${esc(r.date)}</td><td>${esc(r.decision)}${r.note?`<br><small class="muted">${esc(r.note)}</small>`:""}</td><td>${esc(r.final)}<br><small class="muted">합의 ${r.consensus.toFixed(2)}</small></td><td class="num ${Fmt.cls(r.ret)}">${Fmt.won(r.px)} → ${P(r.ret)}<br><small class="muted">${Math.floor(r.days)}일${r.mature?"":" · 채점 대기"}</small></td></tr>`).join("")}</tbody></table>`:""}
+    <div class="muted" style="font-size:12px;margin-top:4px">채점된 기록 ${g.n}건 · 적중률 원탁회의 ${pctH(g.hit.council)} · 버핏 ${pctH(g.hit.buffett)} · 린치 ${pctH(g.hit.lynch)} · 멍거 ${pctH(g.hit.munger)} (보유 종목 현재가 기준)</div>
+    <p class="muted" style="font-size:11px">규칙: 버핏(ROE 15%·꾸준함·부채·영업이익률·이익수익률 대 국고채 ${S().bondYield}%·적정 PBR 안전마진), 린치(6가지 유형·배당 조정 PEG·부채), 멍거(훌륭한 기업·적정 가격·역발상 거부권).
+      근거: Berkshire Hathaway 주주서한(1977·1979·1987·1992), Hagstrom 『The Warren Buffett Way』(1994), Lynch 『One Up on Wall Street』(1989) 7·13장, Munger 'The Psychology of Human Misjudgment'(1995)·『Poor Charlie's Almanack』(2005), Shefrin &amp; Statman(1985), Damodaran 적정 PBR. 실제 인물의 의견이 아니라 공개된 원칙을 규칙으로 옮긴 것이며 투자 권유가 아닙니다.</p>`;
+  },
+  councilBind(h,A){
+    const C=this.C; if(!C) return;
+    const b=$("#dtSayCouncil");
+    if(b) b.onclick=()=>{ if(!Announcer.enabled) setVoice(true); for(const s of Advisor.speech(h.name||h.code,C)) Announcer.say(s.text,{dir:0,prio:2,pitch:s.pitch}); };
+    document.querySelectorAll("#dtBody [data-dec]").forEach(x=>x.onclick=()=>{
+      const J=this.journal(), st={}; C.masters.forEach(m=>st[m.id]=+m.stance.toFixed(2));
+      J.push({t:Date.now(), date:Clock.kst().ymd, code:h.code, name:h.name, px:A.px, decision:x.dataset.dec, note:($("#advNote").value||"").slice(0,120),
+        consensus:+C.consensus.toFixed(2), st, final:C.final.t, v:Advisor.VERSION});
+      this.saveJournal(J); this.render();
+    });
+  },
+
   /* ---------- 매물대(가격대별 거래량, Volume Profile) ----------
      최근 days거래일 일봉의 거래량을 그날 저가~고가 구간에 고르게 나눠 bins개 가격대에 누적 (일봉 근사법).
      POC: 거래가 가장 많이 쌓인 가격대 / 가치영역(VA): POC부터 넓혀 전체 거래량의 70%를 담는 구간
@@ -1554,6 +1622,7 @@ function renderSettings(){
   <div class="rule"><div class="d">장 시작·마감 안내<small>NXT 프리 08:00 · KRX 동시호가 08:30 · NXT 프리 마감 08:50 · 정규장 09:00 · NXT 정규 마감·KRX 동시호가 15:20 · KRX 마감 요약 15:30 · NXT 애프터 15:40 · KRX 애프터 16:00 · 전체 마감 20:00</small></div>${sw("schedule",s.schedule)}</div>
   <div class="rule"><div class="d">예고 안내<small>07:55, 08:55, 15:10, 19:50에 “곧 시작/마감” 미리 알림</small></div>${sw("schedulePre",s.schedulePre)}</div>
   <div class="rule"><div class="d">화면 꺼짐 방지<small>노트북/태블릿을 켜두고 들을 때</small></div>${sw("wakeLock",s.wakeLock)}</div>
+  <div class="rule"><div class="d">국고채 10년 금리(%)<small>투자 대가 원탁회의: 버핏식 '이익수익률 대 채권' 비교 기준. 실제 금리에 맞춰 바꾸세요</small></div>${nb("bondYield",s.bondYield,0.1)}</div>
   <div style="margin-top:8px"><button class="btn sm" id="btnTest">▶ 음성 테스트</button></div>
 
   <h4>🔔 알림 규칙</h4>

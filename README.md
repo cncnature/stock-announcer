@@ -164,6 +164,27 @@ Worker는 네이버의 정해진 시세·검색 주소만 호출하고(임의 �
 - 설계 근거·선행기술·청구항 초안: [docs/uslink-invention.md](docs/uslink-invention.md)
 - ⚠ 통계적 참고치이며 투자 권유가 아닙니다.
 
+## 3-3. 🎩 투자 대가 원탁회의 (버핏 · 린치 · 멍거 자가 자문)
+종목 상세 패널(행 클릭)의 '손절 판단' 아래에 붙습니다. 엔진: `static/advisor-engine.js` (API 키·LLM 없이 브라우저에서 계산)
+- **세 대가 점수(0~100)와 판단**: 버핏(ROE 3년 평균·꾸준함·부채·영업이익률·이익수익률 대 국고채·적정 PBR 안전마진), 린치(6가지 유형·배당 조정 PEG·부채), 멍거(훌륭한 기업·적정 가격)
+- **멍거 역발상 거부권**: 적자·부채비율 200% 초과·평범한 ROE에 PER 50배 초과·5년 중 적자 2해 이상이면 다른 점수와 무관하게 '회피·보류'
+- **합의·불일치·확신도**와 **반대 의견**(결론과 반대 방향의 가장 강한 근거)
+- **시간 지평 분리 처방**: 대가(장기 가치)와 차트 손절 판단이 엇갈리면 '장기 코어 N% · 트레이딩 M%'로 나눠 관리하도록 비율 제시
+- **내 판단 습관 점검**: 내 평균가·손익·비중·손절가 설정 여부·최근 급등락으로 매몰비용, 처분효과, FOMO, 공포 매도, 과신, 본전 앵커링, 규칙 없는 보유, 확증편향을 찾아 처방
+- **🗣 회의 듣기**: 대가마다 목소리 높이를 달리해 차례로 읽음
+- **의사결정 일지**: 매수·보유·매도·관망 버튼으로 결정과 이유를 남기면 28일 뒤부터 원탁회의·대가별 적중률을 실제 가격으로 채점 (브라우저에 저장)
+- 연간 재무는 `m.stock.naver.com/api/stock/{code}/finance/annual` **[추정: 비공식 API]** 에서 받습니다. 못 받으면 PER·EPS·BPS 만으로 계산하고 '자료 충분도'를 낮춥니다. 진단: `/api/raw?code=005930&kind=fin`
+- 설정 → **국고채 10년 금리(%)** 를 실제 금리에 맞춰 바꾸세요(기본 3.0).
+
+**Claude Code 에서 쓰기** (Everything Claude Code 식 skills · agents · commands 구조)
+```
+.claude/skills/investor-council/SKILL.md   자문 절차·규칙 요약·출력 형식·일지(data/council-journal.md)
+.claude/agents/buffett-advisor.md · lynch-advisor.md · munger-advisor.md   서로의 결론을 보지 않는 병렬 자문역
+.claude/commands/council.md                /council 005930 57360 10
+tools/council_cli.js                       node tools/council_cli.js 005930 --avg 57360 --qty 10  (화면과 같은 엔진, JSON 출력)
+```
+`C:\stock-announcer` 에서 `claude` 를 실행하고 `/council 034020 57360` 처럼 부르면 됩니다(서버 켜 둔 상태). 설계 문서: `docs/council-invention.md`
+
 ## 4. 알림 규칙 (기본값, 설정에서 변경)
 
 | # | 규칙 | 기본값 | 우선순위 | 근거 |
