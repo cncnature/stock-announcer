@@ -1,0 +1,43 @@
+name: validate
+
+# 걷기 검증을 GitHub 에서 직접 돌려 볼 수 있게 한다. (Actions 탭 → validate → Run workflow)
+# 가상 데이터만 쓰므로 인터넷 시세 접속이 필요 없고 비밀 키도 쓰지 않는다.
+on:
+  workflow_dispatch:
+    inputs:
+      quick:
+        description: "빠른 스모크만 실행 (true/false)"
+        default: "false"
+  pull_request:
+    paths: ["uslink.py", "validation/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  walkforward:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 단위 시험
+        run: python -m unittest discover -s validation -p "test_*.py" -v
+      - name: 걷기 검증 (가상 시장 2종)
+        run: |
+          if [ "${{ github.event.inputs.quick }}" = "true" ]; then
+            python validation/walkforward.py --quick --out validation/RESULTS-ci.md
+          else
+            python validation/walkforward.py --out validation/RESULTS-ci.md
+          fi
+      - name: 요약을 Actions 화면에 표시
+        if: always()
+        run: |
+          if [ -f validation/RESULTS-ci.md ]; then cat validation/RESULTS-ci.md >> "$GITHUB_STEP_SUMMARY"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: walkforward-results
+          path: validation/RESULTS-ci.*
