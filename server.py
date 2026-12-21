@@ -391,6 +391,12 @@ class Handler(SimpleHTTPRequestHandler):
     def __init__(self, *a, **kw):
         super().__init__(*a, directory=STATIC, **kw)
 
+    def end_headers(self):
+        # 화면 파일(html/js)을 브라우저가 오래 들고 있지 않게: 파일을 덮어쓴 뒤 새로 고침만 하면 새 버전이 보이도록 매번 확인(no-cache)
+        if "/api/" not in self.path:
+            self.send_header("Cache-Control", "no-cache")
+        super().end_headers()
+
     def log_message(self, fmt, *args):  # 조용히
         first = str(args[0]) if args else ""
         if "/api/" not in first:

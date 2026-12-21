@@ -106,6 +106,22 @@ IPO_SKIP = 5        # 상장 직후 거래일(공모가 대비 급등락)은 학
 YAHOO = "https://{host}/v8/finance/chart/{sym}?range={rng}&interval={iv}&includePrePost=false"
 
 
+def us_hot(ts=None):
+    """미국 정규장(동부 09:25~16:20, 평일)이면 True. 서머타임: 3월 둘째 일요일 ~ 11월 첫째 일요일 (휴장일은 무시)
+    Windows 기본 Python 엔 시간대 DB(tzdata)가 없을 수 있어 직접 계산한다. worker.js usHot() 과 같은 규칙."""
+    t = datetime.fromtimestamp(time.time() if ts is None else ts, tz=timezone.utc)
+
+    def nth_sunday(y, m, n):
+        d = datetime(y, m, 1, tzinfo=timezone.utc)
+        return d.day + ((6 - d.weekday()) % 7) + 7 * (n - 1)
+    y = t.year
+    dst_on = datetime(y, 3, nth_sunday(y, 3, 2), 7, tzinfo=timezone.utc)    # 02:00 EST = 07:00 UTC
+    dst_off = datetime(y, 11, nth_sunday(y, 11, 1), 6, tzinfo=timezone.utc)  # 02:00 EDT = 06:00 UTC
+    et = t + timedelta(hours=-4 if dst_on <= t < dst_off else -5)
+    mins = et.hour * 60 + et.minute
+    return et.weekday() < 5 and 9 * 60 + 25 <= mins < 16 * 60 + 20
+
+
 def kst_now():
     return datetime.now(KST)
 
@@ -550,6 +566,10 @@ class DataSource:
         return data
 
     def yahoo(self, sym, rng="2y", iv="1d", ttl=600):
+        # 미국 정규장 중(+마감 뒤 20분)에는 값이 계속 바뀌므로 캐시를 60초로 줄인다.
+        # 10분 캐시면 PC(server.py)와 휴대폰(Worker)이 서로 다른 시각의 스냅숏을 써서 결과가 1~3%p 달라진다.
+        if us_hot():
+            ttl = min(ttl, 60)
         def get():
             last = None
             for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
@@ -865,7 +885,7 @@ class Engine:
         return {
             "ok": True, "demo": self.demo, "generatedAt": now.strftime("%Y-%m-%d %H:%M:%S KST"),
             "elapsed": round(time.time() - t0, 2), "target": target, "usSession": sess,
-            "usLive": us_live, "provisional": provisional, "krOpen": kr_open,
+            "usLive": us_live, "provisional": provisional, "usAsOf": meta.get("regularMarketTime"), "krOpen": kr_open,
             "futures": {k: {"name": FUTURES[k], "drift": v * 100} for k, v in drift.items()},
             "market": {s: dict(last_us[s], name=n) for s, n in MARKET.items() if s in last_us},
             "usMovers": sorted(({"sym": s, "name": US_TICKERS[s][0], "themes": US_TICKERS[s][1], **last_us[s]}

@@ -140,6 +140,7 @@ const f1=v=>fx(v,1), f2=v=>fx(v,2);
 const cls=v=>v>0?"up":v<0?"down":"flat";
 const pct=v=>v==null?"-":v.toFixed(0)+"%";
 const dstr=d=>d?`${d.slice(4,6)}/${d.slice(6,8)}`:"-";
+const asOfKst=ts=>new Date(ts*1000).toLocaleTimeString("ko-KR",{timeZone:"Asia/Seoul",hour:"2-digit",minute:"2-digit",hour12:false})+" KST";   // 미국 시세가 찍힌 시각
 const W=n=>n==null?"-":Math.round(n).toLocaleString("ko-KR");
 const LS_KEY="stockAnnouncer.v1";
 
@@ -179,7 +180,7 @@ async function runBrowser(base, hs, force){
   if(!ping.uslink) return {setup:"Worker 가 예전 버전입니다. 저장소의 새 worker.js 로 다시 배포(Deploy)해 주세요. 미국 시세 중계(/api/yahoo)가 추가됐습니다."};
   const key="uslink.last:v"+USLink.ENGINE_VERSION+":"+hs.map(h=>h.code).join(",");
   for(const k of Object.keys(localStorage)) if(k.startsWith("uslink.last:")&&k!==key) localStorage.removeItem(k);   // 예전 버전 계산 결과 버림
-  if(!force){ try{ const c=JSON.parse(localStorage.getItem(key)); if(c&&Date.now()-c.t<5*60e3&&c.d.engineVersion===USLink.ENGINE_VERSION) return c.d; }catch(e){} }
+  if(!force){ try{ const c=JSON.parse(localStorage.getItem(key)); if(c&&Date.now()-c.t<(c.d.provisional||c.d.usLive?60e3:5*60e3)&&c.d.engineVersion===USLink.ENGINE_VERSION) return c.d; }catch(e){} }
   st.engine=new USLink.Engine(new USLink.WorkerSource(base), {ext:new USLink.ExtSignals()});
   const names={}; hs.forEach(h=>names[h.code]=h.name);
   const codes=[...new Set([...hs.map(h=>h.code), ...USLink.KR_UNIVERSE.map(x=>x[0])])];
@@ -235,7 +236,7 @@ function header(d){
 
 function tape(d){
   const items=[];
-  for(const k of ["^GSPC","^IXIC","^SOX","^VIX","KRW=X"]){ const m=d.market[k]; if(m) items.push([m.name, m.ret, `${dstr(m.date)} 종가 기준`]); }
+  for(const k of ["^GSPC","^IXIC","^SOX","^VIX","KRW=X"]){ const m=d.market[k]; if(m) items.push([m.name, m.ret, d.provisional&&d.usAsOf ? `장중 ${asOfKst(d.usAsOf)} 시세 (잠정)` : `${dstr(m.date)} 종가 기준`]); }
   for(const [k,f] of Object.entries(d.futures||{})) items.push([f.name, f.drift, "미국 마감 이후 변화"]);
   return `<div class="tape">${items.map(([k,v,s])=>`<div><div class="k">${esc(k)}</div><div class="v num ${k==="VIX"||k==="원/달러"?"":cls(v)}">${f2(v)}%</div><div class="s">${s}</div></div>`).join("")}</div>`;
 }

@@ -458,7 +458,7 @@ class Engine {
     const fmt = now.t.toISOString().slice(0, 19).replace("T", " ");
     return {
       ok: true, demo: this.demo, engine: "browser", generatedAt: fmt + " KST", elapsed: +((Date.now() - t0) / 1000).toFixed(2),
-      target, usSession: sess, usLive, provisional, krOpen,
+      target, usSession: sess, usLive, provisional, usAsOf: meta.regularMarketTime ?? null, krOpen,
       futures: Object.fromEntries(Object.entries(drift).map(([k, v]) => [k, { name: FUTURES[k], drift: v * 100 }])),
       market,
       usMovers: Object.keys(US_TICKERS).filter(s => lastUs[s]).map(s => ({ sym: s, name: US_TICKERS[s][0], themes: US_TICKERS[s][1], ...lastUs[s] })).sort((a, b) => b.ret - a.ret),

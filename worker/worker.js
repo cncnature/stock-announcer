@@ -54,7 +54,7 @@ export default {
 
     const url = new URL(request.url);
     try {
-      if (url.pathname === "/api/ping") return json({ ok: true, server: "stock-announcer-worker", version: 3, uslink: true, advisor: true }, 200, cors);
+      if (url.pathname === "/api/ping") return json({ ok: true, server: "stock-announcer-worker", version: 4, uslink: true, advisor: true, usHot: usHot() }, 200, cors);
 
       // 미국·선물·환율 일봉/15분봉 (Yahoo) — 원본 JSON 그대로
       if (url.pathname === "/api/yahoo") {
@@ -65,7 +65,7 @@ export default {
         let last;
         for (const host of ["query1.finance.yahoo.com", "query2.finance.yahoo.com"]) {
           try {
-            const t = await getText(YAHOO(host, sym, range, iv), ctx, iv === "15m" ? 120 : 600, { "Referer": "https://finance.yahoo.com/" });
+            const t = await getText(YAHOO(host, sym, range, iv), ctx, iv === "15m" ? 120 : usHot() ? 60 : 600, { "Referer": "https://finance.yahoo.com/" });
             return new Response(t, { status: 200, headers: { ...cors, "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" } });
           } catch (e) { last = e; }
         }
@@ -194,6 +194,16 @@ const INFO_KEYS = {
   estPer: [["cnsPer"], ["추정PER"]], estEps: [["cnsEps"], ["추정EPS"]],
 };
 // 연간 재무 (server.py parse_finance 와 같은 결과): {periods:[{key,title,est}], rows:{제목:[값...]}}
+// 미국 정규장(동부 09:25~16:20 평일)이면 true → 미국 시세 캐시 60초 (uslink.py us_hot 과 같은 규칙)
+function usHot(ms = Date.now()) {
+  const t = new Date(ms), y = t.getUTCFullYear();
+  const nthSunday = (m, n) => { const d = new Date(Date.UTC(y, m, 1)); return 1 + ((7 - d.getUTCDay()) % 7) + 7 * (n - 1); };
+  const on = Date.UTC(y, 2, nthSunday(2, 2), 7), off = Date.UTC(y, 10, nthSunday(10, 1), 6);
+  const et = new Date(ms + (ms >= on && ms < off ? -4 : -5) * 3600e3);
+  const mins = et.getUTCHours() * 60 + et.getUTCMinutes(), wd = et.getUTCDay();
+  return wd >= 1 && wd <= 5 && mins >= 9 * 60 + 25 && mins < 16 * 60 + 20;
+}
+
 function parseFinance(d) {
   const fi = d && typeof d.financeInfo === "object" && d.financeInfo ? d.financeInfo : d;
   if (!fi || typeof fi !== "object") return null;
