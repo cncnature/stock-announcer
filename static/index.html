@@ -210,7 +210,7 @@ footer{color:var(--muted);font-size:11px;text-align:center;padding:10px 18px 30p
   <section style="display:flex;flex-direction:column;gap:16px;min-width:0">
     <div class="card">
       <div class="summary">
-        <div><div class="k">평가금액</div><div class="v num" id="sEval">0원</div><div class="s muted" id="sCost">매입 0원</div></div>
+        <div><div class="k">평가금액</div><div class="v num" id="sEval">0원</div><div class="s muted" id="sCost">매입 0원</div><div class="s muted" id="sGross"></div></div>
         <div><div class="k">평가손익</div><div class="v num" id="sPnl">0원</div><div class="s num" id="sPnlR">0.00%</div></div>
         <div><div class="k">오늘 계좌 변동</div><div class="v num" id="sDay">0원</div><div class="s num" id="sDayR">0.00%</div></div>
         <div><div class="k">시장 대비 (오늘)</div><div class="v num" id="sAlpha">-</div><div class="s muted">계좌 등락 − KOSPI 등락</div></div>
@@ -267,9 +267,10 @@ footer{color:var(--muted);font-size:11px;text-align:center;padding:10px 18px 30p
       <div class="field"><label>현재가 (참고)</label><input id="fNow" readonly></div>
     </div>
     <div class="grid2">
-      <div class="field"><label>평균 매수가 (원)</label><input id="fAvg" inputmode="numeric" placeholder="예) 68,500"></div>
+      <div class="field"><label>평균 매수가 (원)</label><input id="fAvg" inputmode="decimal" placeholder="예) 68,500"></div>
       <div class="field"><label>보유 수량 (주) · 선택</label><input id="fQty" inputmode="numeric" placeholder="예) 30"></div>
     </div>
+    <div class="field"><label>투자원금 (원) · 선택</label><input id="fCost" inputmode="numeric" placeholder="증권사 앱의 종목별 원금. 넣으면 평균가를 소수점까지 계산"></div>
     <div class="grid2">
       <div class="field"><label>목표가 (원) · 선택</label><input id="fTarget" inputmode="numeric"></div>
       <div class="field"><label>손절가 (원) · 선택</label><input id="fStop" inputmode="numeric"></div>
@@ -316,6 +317,8 @@ const DEFAULT_SETTINGS = {
   budgetPerHour: 20,          // 시간당 음성 알림 상한(긴급 제외)
   fuseMs: 1500,               // 이 시간 안에 생긴 알림은 한 문장으로 묶음
   briefMin: 30,               // 정기 브리핑 간격(분), 0 = 끔
+  netFees: true,              // 평가금액·손익에서 매도 거래세와 매수·매도 수수료를 뺌 (토스증권 표시와 맞춤)
+  feePct: 0.014,              // 수수료율(%, 편도). 토스증권 NXT 0.014 / KRX 0.015
   bondYield: 3.0,             // 투자 대가 원탁회의: 버핏 이익수익률 비교용 국고채 10년 금리(%)
   schedule: true,             // 장 시작·마감 등 세션 안내
   schedulePre: true,          // 5~10분 전 예고 안내
@@ -374,6 +377,28 @@ const Fmt = {
   sayPct: v => { const a = Math.abs(v); return String(parseFloat(a>=10 ? a.toFixed(1) : a.toFixed(2))) + "퍼센트"; },
   sayDir: v => v>0 ? "상승" : v<0 ? "하락" : "보합",
   sayPnl: v => (v>=0 ? "수익률 플러스 " : "수익률 마이너스 ") + Fmt.sayPct(v),
+};
+
+/* ------------------------------ Pos (평가금액·손익) ------------------------------
+   평가금액 = 현재가×수량 − 매도 거래세 − 매도 수수료 − 매수 수수료, 평가손익 = 평가금액 − 매입금액
+   증권사 앱 표시 금액과 대조해 역산한 식이며 토스증권의 공식 계산식은 아님.
+   거래세 0.20% = 2026년 코스피 0.05%+농특세 0.15%, 코스닥 0.20%. ETF·ETN은 거래세 없음.
+   종목마다 세금·수수료를 10원 미만 절사 */
+const TAX = 0.0020;
+const Pos = {
+  fee(){ const f=Number(S().feePct); return f>=0 ? f/100 : 0.00014; },
+  tax(h){ return /^(KODEX|TIGER|ACE|RISE|SOL|PLUS|HANARO|KOSEF|KIWOOM|KBSTAR|ARIRANG|TIMEFOLIO|TIME|1Q|WON|BNK|FOCUS|히어로즈|마이다스|파워)\s|ETN/i.test(h.name||"") ? 0 : TAX; },
+  /* 수량이 없으면 1주 기준. 평균가가 없으면 null */
+  of(h, px){
+    if(!h.avg || px==null) return null;
+    const n=h.qty||1, cut=x=>h.qty ? Math.floor(x/10+1e-9)*10 : x;
+    const gross=px*n, cost=h.avg*n;
+    const costs=S().netFees ? cut(gross*this.tax(h))+cut(gross*this.fee())+cut(cost*this.fee()) : 0;
+    const net=gross-costs, pnl=net-cost;
+    return {gross, cost, costs, eval:net, pnl, rate:pnl/cost*100};
+  },
+  rate(h, px){ return this.of(h,px)?.rate ?? null; },
+  breakeven(h){ return h.avg ? h.avg*(1+this.fee())/(1-this.fee()-this.tax(h)) : null; },
 };
 
 /* ------------------------------ Clock (KST) ------------------------------ */
@@ -718,7 +743,7 @@ const Engine = {
     return gap>0 ? ` 코스피보다 ${Fmt.sayPct(gap)}포인트 강한 흐름입니다.` : ` 코스피보다 ${Fmt.sayPct(gap)}포인트 약한 흐름입니다.`;
   },
   impact(h, dPrice){ return h.qty ? ` 계좌 영향은 약 ${Fmt.sayMoney(dPrice*h.qty)}입니다.` : ""; },
-  pnlOf(h,q){ return h.avg ? (q.price/h.avg-1)*100 : null; },
+  pnlOf(h,q){ return Pos.rate(h,q.price); },
 
   /* 한 종목의 새 시세 q 가 들어올 때마다 실행 */
   run(h, q){
@@ -784,20 +809,20 @@ const Engine = {
           // 일부 익절 안내: 처음 도달(기본 10%)은 '일부 익절', 그 이상 단계는 '추가 익절 / 이익 보전'
           const firstTp = !s.fired.has("tpDone"); s.fired.add("tpDone");
           const sellQty = h.qty ? Math.max(1, Math.floor(h.qty*TP.ratio/100)) : 0;
-          const lock = sellQty ? ` 예를 들어 보유 수량의 ${TP.ratio}퍼센트인 ${sellQty}주를 매도하면 약 ${Fmt.sayMoney((q.price-h.avg)*sellQty)}의 수익을 확정할 수 있습니다.` : "";
+          const lock = sellQty ? ` 예를 들어 보유 수량의 ${TP.ratio}퍼센트인 ${sellQty}주를 매도하면 약 ${Fmt.sayMoney(Pos.of({...h,qty:sellQty},q.price).pnl)}의 수익을 확정할 수 있습니다.` : "";
           const advice = firstTp
             ? ` 일부 익절을 고려해 보실 시점입니다.${lock} 남은 수량은 평균단가 위에 이익 보전 손절가를 두는 방법도 있습니다.`
             : ` 추가 익절이나 이익 보전 손절가 상향을 점검해 보세요.${lock}`;
-          A("tp", 3, 1, pnl, `${name}, 수익률이 ${hit}퍼센트를 넘었습니다. 현재 ${Fmt.sayPnl(pnl)}${h.qty?", 평가이익 "+Fmt.sayMoney((q.price-h.avg)*h.qty):""}입니다.${advice}`,
+          A("tp", 3, 1, pnl, `${name}, 수익률이 ${hit}퍼센트를 넘었습니다. 현재 ${Fmt.sayPnl(pnl)}${h.qty?", 평가이익 "+Fmt.sayMoney(Pos.of(h,q.price).pnl):""}입니다.${advice}`,
             `${name} 익절 구간 ${Fmt.sayPct(pnl)}`);
         } else if(hit!=null) A("pnl", Math.abs(hit)>=10?2:1, Math.sign(hit), pnl,
-          hit>0 ? `${name}, 수익률이 ${hit}퍼센트를 넘었습니다. 현재 ${Fmt.sayPnl(pnl)}${h.qty?", 평가이익 "+Fmt.sayMoney((q.price-h.avg)*h.qty):""}입니다.`
-                : `${name}, 손실률이 ${Math.abs(hit)}퍼센트에 이르렀습니다. 현재 ${Fmt.sayPnl(pnl)}${h.qty?", 평가손실 "+Fmt.sayMoney((q.price-h.avg)*h.qty):""}입니다.`,
+          hit>0 ? `${name}, 수익률이 ${hit}퍼센트를 넘었습니다. 현재 ${Fmt.sayPnl(pnl)}${h.qty?", 평가이익 "+Fmt.sayMoney(Pos.of(h,q.price).pnl):""}입니다.`
+                : `${name}, 손실률이 ${Math.abs(hit)}퍼센트에 이르렀습니다. 현재 ${Fmt.sayPnl(pnl)}${h.qty?", 평가손실 "+Fmt.sayMoney(Pos.of(h,q.price).pnl):""}입니다.`,
           `${name} 손익 ${Fmt.sayPct(pnl)}`);
       }
       if(R.breakeven.on && s.lastPnl!=null){
-        if(s.lastPnl < -0.2 && pnl >= 0 && this.cooldown(s,"be+",10*60e3)) A("be",2,1,pnl,`${name}, 평균단가 ${Fmt.sayPrice(h.avg)} 선을 회복해 수익 구간으로 들어섰습니다.`,`${name} 본전 회복`);
-        if(s.lastPnl > 0.2 && pnl < 0 && this.cooldown(s,"be-",10*60e3)) A("be",2,-1,pnl,`${name}, 평균단가 아래로 내려왔습니다. 현재 ${Fmt.sayPnl(pnl)}입니다.`,`${name} 평균가 이탈`);
+        if(s.lastPnl < -0.2 && pnl >= 0 && this.cooldown(s,"be+",10*60e3)) A("be",2,1,pnl,`${name}, ${S().netFees?"세금과 수수료를 뺀 본전":"평균단가 "+Fmt.sayPrice(h.avg)} 선을 회복해 수익 구간으로 들어섰습니다.`,`${name} 본전 회복`);
+        if(s.lastPnl > 0.2 && pnl < 0 && this.cooldown(s,"be-",10*60e3)) A("be",2,-1,pnl,`${name}, ${S().netFees?"세금과 수수료를 뺀 본전":"평균단가"} 아래로 내려왔습니다. 현재 ${Fmt.sayPnl(pnl)}입니다.`,`${name} 평균가 이탈`);
       }
       s.lastPnl = pnl;
     }
@@ -940,13 +965,14 @@ const UI = {
   render(){
     const hs = Store.data.holdings;
     $("#empty").style.display = hs.length ? "none" : "block";
-    let cost=0, evalv=0, day=0, prevEval=0;
+    let cost=0, evalv=0, gross=0, day=0, prevEval=0;
     this.view = hs.map((h,i)=>({h, i, q:this.quotes[h.code]}));
-    for(const v of this.view){ if(v.q && h_ok(v.h)){ cost+=v.h.avg*v.h.qty; evalv+=v.q.price*v.h.qty; day+=(v.q.change||0)*v.h.qty; prevEval+=(v.q.price-(v.q.change||0))*v.h.qty; } }
+    for(const v of this.view){ if(v.q && h_ok(v.h)){ const p=Pos.of(v.h,v.q.price); cost+=p.cost; evalv+=p.eval; gross+=p.gross; day+=(v.q.change||0)*v.h.qty; prevEval+=(v.q.price-(v.q.change||0))*v.h.qty; } }
     function h_ok(h){ return h.avg && h.qty; }
     const pnl=evalv-cost, pnlR=cost?pnl/cost*100:0, dayR=prevEval?day/prevEval*100:0;
-    this.portfolio={cost,eval:evalv,pnl,pnlR,day,dayR};
+    this.portfolio={cost,eval:evalv,gross,pnl,pnlR,day,dayR};
     $("#sEval").textContent=Fmt.won(evalv)+"원"; $("#sCost").textContent="매입 "+Fmt.won(cost)+"원";
+    $("#sGross").textContent = S().netFees&&gross ? `세금·수수료 ${Fmt.won(gross-evalv)}원 차감 (차감 전 ${Fmt.won(gross)}원)` : "";
     const set=(id,txt,v)=>{const e=$(id); e.textContent=txt; e.className=e.className.replace(/\b(up|down|flat)\b/g,"")+" "+Fmt.cls(v);};
     set("#sPnl",Fmt.signWon(pnl)+"원",pnl); set("#sPnlR",Fmt.pct(pnlR),pnlR);
     set("#sDay",Fmt.signWon(day)+"원",day); set("#sDayR",Fmt.pct(dayR),dayR);
@@ -954,10 +980,10 @@ const UI = {
     $("#sBudget").textContent = `${Announcer.budgetUsed()} / ${S().budgetPerHour}`;
     const iv=S().briefMin; $("#sNext").textContent = iv&&Brief.last ? "다음 브리핑 "+new Date(Brief.last+iv*60e3).toLocaleTimeString("ko-KR",{hour:"2-digit",minute:"2-digit",timeZone:"Asia/Seoul"}) : "정기 브리핑 끔";
     // 비중 막대
-    $("#weights").innerHTML = this.view.filter(v=>v.q&&v.h.qty).map(v=>`<span title="${v.h.name} ${(v.q.price*v.h.qty/evalv*100).toFixed(1)}%" style="width:${v.q.price*v.h.qty/evalv*100}%;background:${this.colors[v.i%10]}"></span>`).join("");
+    $("#weights").innerHTML = this.view.filter(v=>v.q&&v.h.qty).map(v=>`<span title="${v.h.name} ${(v.q.price*v.h.qty/gross*100).toFixed(1)}%" style="width:${v.q.price*v.h.qty/gross*100}%;background:${this.colors[v.i%10]}"></span>`).join("");
     // 정렬
     const sort=$("#sortSel").value, vs=this.view.slice();
-    const pn=v=>v.q&&v.h.avg?(v.q.price/v.h.avg-1):-1e9;
+    const pn=v=>v.q?Pos.rate(v.h,v.q.price)??-1e9:-1e9;
     if(sort==="rate") vs.sort((a,b)=>(b.q?.changeRate??-1e9)-(a.q?.changeRate??-1e9));
     if(sort==="pnl") vs.sort((a,b)=>pn(b)-pn(a));
     if(sort==="weight") vs.sort((a,b)=>((b.q?.price||0)*(b.h.qty||0))-((a.q?.price||0)*(a.h.qty||0)));
@@ -965,7 +991,7 @@ const UI = {
     vs.forEach(v=>this.spark(v));
   },
   row({h,i,q}){
-    const r = q?.changeRate, pnl = q&&h.avg ? (q.price/h.avg-1)*100 : null, amt = q&&h.avg&&h.qty ? (q.price-h.avg)*h.qty : null;
+    const r = q?.changeRate, pos = q ? Pos.of(h,q.price) : null, pnl = pos?.rate ?? null, amt = pos&&h.qty ? pos.pnl : null;
     const prev=this.prevPrice[h.code]; const flash = q&&prev!=null&&q.price!==prev ? (q.price>prev?"flash-up":"flash-down") : "";
     let range="";
     if(q && q.high && q.low && q.high>q.low){
@@ -1053,9 +1079,8 @@ function esc(s){ return String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&l
    종목 행을 클릭하면 열림. 데이터: /api/detail (일봉 260일 · 종목지표 · 외국인/기관 순매매)
    지표는 모두 브라우저에서 직접 계산 (출처: 일봉 종가·고가·저가·거래량)
    - 이동평균(5/20/60/120), RSI(14, Wilder), MACD(12,26,9), 볼린저밴드(20,2), ATR(14, Wilder)
-   - 손익분기 = 평균가 × (1+매수수수료) ÷ (1−매도수수료−거래세)  · 수수료 0.015%, 거래세 0.20%(2026, 코스피 0.05%+농특세 0.15%, 코스닥 0.20%)
+   - 손익분기 = 평균가 × (1+매수수수료) ÷ (1−매도수수료−거래세)  · 요율은 Pos 참고
    모든 내용은 규칙 기반 참고 정보이며 투자 권유가 아님 */
-const FEE = 0.00015, TAX = 0.0020;
 const TA = {
   sma(a,n){ return a.map((_,i)=> i<n-1 ? null : a.slice(i-n+1,i+1).reduce((x,y)=>x+y,0)/n); },
   ema(a,n){ const k=2/(n+1); let e=null; return a.map((v,i)=> e = e==null ? (i>=n-1 ? a.slice(0,n).reduce((x,y)=>x+y,0)/n : null) : v*k+e*(1-k)).map((v,i)=>i<n-1?null:v); },
@@ -1121,7 +1146,7 @@ const Detail = {
     const fS=TA.streak(fl,"foreign"), iS=TA.streak(fl,"inst");
     const sum=(k,days)=>fl.slice(0,days).reduce((s,r)=>s+(r[k]||0),0);
     const hrNow=fl[0]?.holdRate ?? d.info?.foreignRate ?? null, hr20=fl[Math.min(19,fl.length-1)]?.holdRate ?? null;
-    const be=h.avg ? h.avg*(1+FEE)/(1-FEE-TAX) : null, pnl=h.avg?(px/h.avg-1)*100:null;
+    const be=Pos.breakeven(h), pnl=Pos.rate(h,px);
     // 손절·목표 후보
     // 호가단위로 반올림 (손절은 아래, 목표는 위로 맞춤)
     const tk=v=>Strength.tick(v), dn=v=>Math.floor(v/tk(v))*tk(v), up=v=>Math.ceil(v/tk(v))*tk(v), A0=atr||px*0.03;
@@ -1175,9 +1200,9 @@ const Detail = {
 
     ${h.avg?`<h4>내 포지션</h4><div class="dt-grid">
       ${card("수익률",P(A.pnl),"평균가 "+W(h.avg)+"원",C(A.pnl))}
-      ${card("평가손익",h.qty?Fmt.signWon((A.px-h.avg)*h.qty)+"원":"-",h.qty?h.qty.toLocaleString()+"주 · 평가 "+W(A.px*h.qty)+"원":"수량 미입력",C(A.pnl))}
-      ${card("손익분기가",W(A.be)+"원","수수료 0.015%×2 · 거래세 0.20% 포함",A.px>=A.be?"up":"down")}
-      ${card("계좌 비중",UI.portfolio.eval&&h.qty?(A.px*h.qty/UI.portfolio.eval*100).toFixed(1)+"%":"-","한 종목 20~25% 이하가 일반적 분산 기준")}
+      ${card("평가손익",h.qty?Fmt.signWon(Pos.of(h,A.px).pnl)+"원":"-",h.qty?h.qty.toLocaleString()+"주 · 평가 "+W(Pos.of(h,A.px).eval)+"원":"수량 미입력",C(A.pnl))}
+      ${card("손익분기가",W(A.be)+"원",`수수료 ${parseFloat((Pos.fee()*100).toFixed(4))}%×2 · 거래세 ${(Pos.tax(h)*100).toFixed(2)}% 포함`,A.px>=A.be?"up":"down")}
+      ${card("계좌 비중",UI.portfolio.gross&&h.qty?(A.px*h.qty/UI.portfolio.gross*100).toFixed(1)+"%":"-","한 종목 20~25% 이하가 일반적 분산 기준")}
     </div>`:""}
 
     ${this.stopHtml(h,A)}
@@ -1263,7 +1288,7 @@ const Detail = {
   saveJournal(j){ localStorage.setItem("advisor.journal", JSON.stringify(j.slice(-500))); },
   councilHtml(h,A,d){
     if(typeof Advisor==="undefined") return "";
-    const port=UI.portfolio.eval, J=this.journal(), last=J.filter(e=>e.code===h.code).slice(-1)[0];
+    const port=UI.portfolio.gross, J=this.journal(), last=J.filter(e=>e.code===h.code).slice(-1)[0];
     const C=this.C=Advisor.council({px:A.px, avg:h.avg, qty:h.qty, stop:h.stop, target:h.target, pnl:A.pnl,
       weight: port&&h.qty ? A.px*h.qty/port : null, info:d.info||{}, fin:d.fin||null,
       tech:{ret5:A.ret5, ret20:A.ret20, ret60:A.ret60, rsi:A.rsi, ma20:A.ma20, volX:A.volX},
@@ -1418,14 +1443,14 @@ const Detail = {
       plan=rr.T.map((x,i)=>{
         const after = i===0 ? dn(Math.max(px, be&&be<x.t-0.5*atr?be:0))            // 1차 후: 판단 시점 가격(또는 본전)으로 → 남은 물량 무손실화
                     : dn(rr.T[i-1].t-0.5*atr);                                        // 2차 이후: 직전 매도가 − 0.5 ATR
-        return {n:i+1, price:x.t, pct:w[i], lvl:x.lvl, chg:(x.t/px-1)*100, pnl:h.avg?(x.t/h.avg-1)*100:null, after,
+        return {n:i+1, price:x.t, pct:w[i], lvl:x.lvl, chg:(x.t/px-1)*100, pnl:Pos.rate(h,x.t), after,
           qty:h.qty?Math.max(1,Math.round(h.qty*w[i]/100)):null};
       });
       if(n===1) plan.rest=`나머지 50%는 ${W(plan[0].after)}원 손절선을 두고 최고가 − ATR 3배(약 ${W(dn(3*atr))}원 폭) 추적 손절로 보유`;
       else plan.rest=`마지막 매도 뒤에도 남기면 최고가 − ATR 3배 추적 손절(Chandelier Exit)로 관리`;
     }
     return {pf, sup:sup.slice(0,4), res:res.slice(0,4), above, aboveAvg, R, score, env, verdict, stop, wideStop, exitT, rr, plan, atr,
-      stopLoss: h.avg?(stop/h.avg-1)*100:null, risk: h.qty?(px-stop)*h.qty:null};
+      stopLoss: Pos.rate(h,stop), risk: h.qty?(px-stop)*h.qty:null};
   },
   stopHtml(h,A){
     const S2=this.S2=this.stopCheck(h,A), W=Fmt.won, P=Fmt.pct, px=A.px, pf=S2.pf;
@@ -1481,7 +1506,7 @@ const Detail = {
     if(A.rsi>=75) g.push("RSI 과열: 신규 추격 매수는 눌림을 기다리는 편이 유리");
     if(A.fS.n>=3&&A.fS.s>0&&A.iS.n>=3&&A.iS.s>0) g.push("외국인·기관 동반 연속 순매수: 수급 우호적");
     if(A.fS.n>=3&&A.fS.s<0&&A.iS.n>=3&&A.iS.s<0) g.push("외국인·기관 동반 연속 순매도: 반등 시 비중 축소 고려");
-    if(h.qty&&UI.portfolio.eval&&A.px*h.qty/UI.portfolio.eval>0.3) g.push("계좌 비중 30% 초과: 한 종목 집중 위험");
+    if(h.qty&&UI.portfolio.gross&&A.px*h.qty/UI.portfolio.gross>0.3) g.push("계좌 비중 30% 초과: 한 종목 집중 위험");
     return g.map(x=>"· "+esc(x)).join("<br>");
   },
   speech(h,A){
@@ -1573,7 +1598,8 @@ function openAdd(i=-1){
   $("#fSearch").value=""; $("#sugg").style.display="none";
   $("#fPicked").value = h ? `${h.name} (${h.code})` : ""; if(h) picked={code:h.code,name:h.name,market:h.market};
   $("#fNow").value = h&&UI.quotes[h.code] ? Fmt.won(UI.quotes[h.code].price)+"원" : "";
-  for(const [id,k] of [["#fAvg","avg"],["#fQty","qty"],["#fTarget","target"],["#fStop","stop"]]) $(id).value = h&&h[k] ? Number(h[k]).toLocaleString("ko-KR") : "";
+  for(const [id,k] of [["#fAvg","avg"],["#fQty","qty"],["#fTarget","target"],["#fStop","stop"]]) $(id).value = h&&h[k] ? Number(h[k]).toLocaleString("ko-KR",{maximumFractionDigits:4}) : "";
+  $("#fCost").value="";
   $("#dlgAdd").showModal(); (h?$("#fAvg"):$("#fSearch")).focus();
 }
 async function doSearch(){
@@ -1589,6 +1615,9 @@ async function pick(it){
   try{ const j=await Source.quotes([it.code]); const q=j.quotes?.[0]; if(q){ $("#fNow").value=Fmt.won(q.price)+"원"; if(!picked.name){ picked.name=q.name; $("#fPicked").value=`${q.name} (${it.code})`; } } }catch(e){}
   $("#fAvg").focus();
 }
+// 증권사 앱은 평균가를 원 단위로 반올림해 보여 주므로, 원금÷수량으로 소수점까지 복원
+function avgFromCost(){ const c=Fmt.parse($("#fCost").value), n=Fmt.parse($("#fQty").value); if(c>0&&n>0) $("#fAvg").value=(c/n).toLocaleString("ko-KR",{maximumFractionDigits:4}); }
+$("#fCost").oninput=$("#fQty").oninput=avgFromCost;
 function saveHolding(){
   if(!picked){ alertInline("종목을 검색해서 선택해 주세요."); return; }
   const h={code:picked.code, name:picked.name||"", market:picked.market||"", avg:Fmt.parse($("#fAvg").value), qty:Fmt.parse($("#fQty").value),
@@ -1623,6 +1652,8 @@ function renderSettings(){
   <div class="rule"><div class="d">장 시작·마감 안내<small>NXT 프리 08:00 · KRX 동시호가 08:30 · NXT 프리 마감 08:50 · 정규장 09:00 · NXT 정규 마감·KRX 동시호가 15:20 · KRX 마감 요약 15:30 · NXT 애프터 15:40 · KRX 애프터 16:00 · 전체 마감 20:00</small></div>${sw("schedule",s.schedule)}</div>
   <div class="rule"><div class="d">예고 안내<small>07:55, 08:55, 15:10, 19:50에 “곧 시작/마감” 미리 알림</small></div>${sw("schedulePre",s.schedulePre)}</div>
   <div class="rule"><div class="d">화면 꺼짐 방지<small>노트북/태블릿을 켜두고 들을 때</small></div>${sw("wakeLock",s.wakeLock)}</div>
+  <div class="rule"><div class="d">평가금액에서 세금·수수료 빼기<small>매도 거래세 0.20%와 매수·매도 수수료를 뺀 금액으로 표시(토스증권 화면 기준). 끄면 현재가 × 수량</small></div>${sw("netFees",s.netFees)}</div>
+  <div class="rule"><div class="d">수수료율(%, 편도)<small>토스증권 NXT 0.014 · KRX 0.015</small></div>${nb("feePct",s.feePct,0.001)}</div>
   <div class="rule"><div class="d">국고채 10년 금리(%)<small>투자 대가 원탁회의: 버핏식 '이익수익률 대 채권' 비교 기준. 실제 금리에 맞춰 바꾸세요</small></div>${nb("bondYield",s.bondYield,0.1)}</div>
   <div style="margin-top:8px"><button class="btn sm" id="btnTest">▶ 음성 테스트</button></div>
 
@@ -1671,6 +1702,7 @@ function renderSettings(){
       Store.save();
       if(key==="voiceURI") Announcer.pickVoice();
       if(key==="wakeLock") applyWakeLock();
+      if(key==="netFees"||key==="feePct"){ Engine.st={}; UI.render(); }
       if(key==="dataMode"||key==="pollSec"){ Source.sinceRetry=99; startTimer(); }
       if(el.type==="range") el.previousElementSibling.textContent = el.previousElementSibling.textContent.replace(/[\d.]+$/, el.value);
     };
@@ -1790,8 +1822,8 @@ function init(){
     if(b.dataset.act==="edit") openAdd(i);
     if(b.dataset.act==="mute"){ h.muted=!h.muted; Store.save(); UI.render(); }
     if(b.dataset.act==="say"){ const q=UI.quotes[h.code]; if(!q) return; if(!Announcer.enabled) setVoice(true);
-      const pnl=h.avg?(q.price/h.avg-1)*100:null;
-      Announcer.say(`${h.name}, 현재가 ${Fmt.sayPrice(q.price)}, 전일 대비 ${Fmt.sayPct(q.changeRate)} ${Fmt.sayDir(q.changeRate)}입니다.${pnl!=null?" 평균단가 대비 "+Fmt.sayPnl(pnl)+(h.qty?", 평가손익 "+(pnl>=0?"플러스 ":"마이너스 ")+Fmt.sayMoney((q.price-h.avg)*h.qty):"")+"입니다.":""}`,{dir:Math.sign(q.changeRate)}); }
+      const pnl=Pos.rate(h,q.price);
+      Announcer.say(`${h.name}, 현재가 ${Fmt.sayPrice(q.price)}, 전일 대비 ${Fmt.sayPct(q.changeRate)} ${Fmt.sayDir(q.changeRate)}입니다.${pnl!=null?" 평균단가 대비 "+Fmt.sayPnl(pnl)+(h.qty?", 평가손익 "+(pnl>=0?"플러스 ":"마이너스 ")+Fmt.sayMoney(Pos.of(h,q.price).pnl):"")+"입니다.":""}`,{dir:Math.sign(q.changeRate)}); }
   };
   $("#btnExport").onclick=()=>{ const a=document.createElement("a"); a.href=URL.createObjectURL(new Blob([JSON.stringify(Store.data,null,2)],{type:"application/json"})); a.download="stock-announcer-backup.json"; a.click(); };
   $("#fileImport").onchange=async e=>{ try{ const d=JSON.parse(await e.target.files[0].text()); if(Array.isArray(d.holdings)){ localStorage.setItem(LS_KEY,JSON.stringify(d)); Store.load(); renderSettings(); UI.render(); poll(); } }catch(err){ $("#updated").textContent="백업 파일을 읽지 못했습니다."; } };
